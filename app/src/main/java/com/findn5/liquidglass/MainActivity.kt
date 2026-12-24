@@ -80,9 +80,9 @@ class MainActivity : AppCompatActivity() {
         val active = isModuleActive()
         statusBox.addView(TextView(this).apply {
             text = if (active) {
-                "● LSPosed 模块已激活（作用域：系统界面 SystemUI）"
+                "● LSPosed 模块已激活（作用域：系统界面 / 系统桌面）"
             } else {
-                "○ 未在 LSPosed 中激活：请先在 LSPosed 勾选「系统界面」并重启 SystemUI"
+                "○ 未在 LSPosed 中激活：请先在 LSPosed 勾选「系统界面」和「系统桌面」并重启"
             }
             textSize = 13f
             setPadding(0, 6.dp(), 0, 0)

@@ -14,7 +14,7 @@ class LiquidGlassHook : IXposedHookLoadPackage {
     companion object {
         private const val TAG = "[FindN5LiquidGlass]"
         private const val MODULE_PKG = "com.findn5.liquidglass"
-        private const val SYSTEMUI_PKG = "com.android.systemui"
+        private val TARGET_PKGS = setOf("com.android.systemui", "com.android.launcher")
 
         // Exact anchor strings verified from OPPO Find N5 SystemUI.apk (classes.dex)
         private const val MAIN_SIGNATURE = "half4 main(float2 position) {"
@@ -136,7 +136,7 @@ float2 lgCalcNormal(float2 p, float2 b, float r) {
             return
         }
 
-        if (lpparam.packageName != SYSTEMUI_PKG) return
+        if (lpparam.packageName !in TARGET_PKGS) return
 
         hookShaderBuilder(lpparam.classLoader)
         hookDrawableShaderUniforms(lpparam.classLoader)
