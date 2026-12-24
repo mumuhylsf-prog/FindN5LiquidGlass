@@ -26,8 +26,14 @@ jobs:
       - name: Build Debug APK
         run: gradle assembleDebug
 
+      - name: Extract Version
+        id: ver
+        run: |
+          VER=$(grep -oP 'versionName\s*=\s*"\K[^"]+' app/build.gradle.kts)
+          echo "version=$VER" >> $GITHUB_OUTPUT
+
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: FindN5LiquidGlass-debug-apk
+          name: FindN5LiquidGlass-v${{ steps.ver.outputs.version }}
           path: app/build/outputs/apk/debug/*.apk

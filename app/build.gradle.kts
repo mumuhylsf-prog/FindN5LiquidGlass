@@ -37,6 +37,14 @@ android {
         }
     }
 
+    applicationVariants.all {
+        val vName = versionName
+        outputs.all {
+            val out = this as com.android.build.gradle.internal.api.BaseVariantOutputImpl
+            out.outputFileName = "FindN5LiquidGlass-v${vName}.apk"
+        }
+    }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
