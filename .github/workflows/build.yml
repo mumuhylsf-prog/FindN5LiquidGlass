@@ -1,0 +1,31 @@
+name: Build LiquidTab-FindN5 APK
+
+on:
+  push:
+    branches: [ main, master, liquidtab-findn5 ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build Debug APK
+        run: chmod +x gradlew && ./gradlew assembleDebug
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: LiquidTab-FindN5-v2.1.2-n5fix
+          path: app/build/outputs/apk/debug/*.apk
