@@ -62,13 +62,13 @@ float2 lgCalcNormal(float2 p, float2 b, float r) {
         float lgSlope = pow(lgInvT, 1.65) * 2.4;
         float2 lgN = lgCalcNormal(rectData.pos, rectData.halfSize, lgR);
 
-        float lgShiftMag = lgBevel * u_lgParams.x * 0.95;
+        float lgShiftMag = lgBevel * u_lgParams.x * 2.55;
         float2 lgShiftCoords = -lgN * lgSlope * lgShiftMag;
         float2 lgCenterNorm = rectData.pos / max(rectData.halfSize, float2(1.0));
-        lgShiftCoords += -lgCenterNorm * lgInvT * 3.5 * u_lgParams.x;
+        lgShiftCoords += -lgCenterNorm * lgInvT * 8.0 * u_lgParams.x;
 
         float2 lgShiftPos = float2(lgShiftCoords.x, -lgShiftCoords.y);
-        float lgDisp = u_lgParams.z * 0.45;
+        float lgDisp = u_lgParams.z * 1.25;
 
         float2 lgPosR = position + lgShiftPos * (1.0 + lgDisp);
         float2 lgPosG = position + lgShiftPos;
@@ -84,36 +84,43 @@ float2 lgCalcNormal(float2 p, float2 b, float r) {
             uniBDFBitmap.eval(lgMapB).b
         );
 
-        // Preserve OPPO native light/dark scrim so icons/text contrast never washes out
+        // Vivid chromatic saturation along the curved glass rim (prism color bending!)
         half lgBgLuma = dot(lgRef, half3(0.2126, 0.7152, 0.0722));
-        lgRef = mix(half3(lgBgLuma), lgRef, half(1.08));
-        lgRef = mix(lgRef, inputColor.rgb, inputColor.a * half(0.85));
+        half lgSat = mix(half(1.12), half(1.48), half(lgInvT));
+        lgRef = mix(half3(lgBgLuma), lgRef, lgSat);
 
-        // Prevent highlight blowout on bright wallpapers/tiles (e.g. flashlight / music card)
+        // Keep glass genuinely transparent! Only preserve colored active tiles, strip milky gray/white fill
+        half lgInMax = max(inputColor.r, max(inputColor.g, inputColor.b));
+        half lgInMin = min(inputColor.r, min(inputColor.g, inputColor.b));
+        half lgInChroma = lgInMax - lgInMin;
+        // Neutral white/gray OPPO fill gets cut to 0.16 so glass stays crystal-clear; colored active tiles keep 0.55
+        half lgFillKeep = mix(half(0.16), half(0.55), smoothstep(half(0.05), half(0.25), lgInChroma));
+        lgRef = mix(lgRef, inputColor.rgb, inputColor.a * lgFillKeep);
+
+        // Subtle 3D glass thickness dark refraction groove just inside the outer bright rim
+        float lgGroove = smoothstep(lgBevel * 0.48, lgBevel * 0.14, lgEdge) * smoothstep(0.5, lgBevel * 0.14, lgEdge);
+        lgRef *= (half(1.0) - half(lgGroove * 0.14 * min(u_lgParams.x + 0.25, 1.2)));
+
+        // Subtle tint from slider (very restrained on bright backgrounds)
         half lgFinalLuma = dot(lgRef, half3(0.2126, 0.7152, 0.0722));
-        // Gently compress highlights when background is already very bright
-        half lgOverBright = smoothstep(half(0.62), half(0.95), lgFinalLuma);
-        lgRef *= mix(half(1.0), half(0.88), lgOverBright);
+        half lgOverBright = smoothstep(half(0.68), half(0.96), lgFinalLuma);
+        half lgDarkFactor = clamp(half(1.0) - smoothstep(half(0.35), half(0.72), lgFinalLuma), half(0.0), half(1.0));
+        lgRef = mix(lgRef, half3(0.90, 0.95, 1.0), half(u_lgParams2.x) * lgDarkFactor * half(0.32));
 
-        // Only apply subtle glass tint on darker surfaces; zero whitewash on bright surfaces
-        half lgDarkFactor = clamp(half(1.0) - smoothstep(half(0.32), half(0.68), lgFinalLuma), half(0.0), half(1.0));
-        lgRef = mix(lgRef, half3(0.92, 0.96, 1.0), half(u_lgParams2.x) * lgDarkFactor * half(0.45));
-
-        // Crisp, thin glass rim specular (avoid wide interior whitewash on small circular tiles)
-        float lgRim = smoothstep(2.6, 0.0, lgEdge);
-        float lgFine = smoothstep(1.3, 0.0, lgEdge);
+        // Crisp double-sided glass rim specular + prismatic edge tint
+        float lgRim = smoothstep(3.0, 0.0, lgEdge);
+        float lgFine = smoothstep(1.4, 0.0, lgEdge);
         float2 lgL = normalize(float2(0.65, 0.76));
         float lgNdl1 = max(dot(lgN, -lgL), 0.0);
         float lgNdl2 = max(dot(lgN,  lgL), 0.0);
 
-        float lgSpecRaw = (pow(lgNdl1, 2.8) * lgRim * 0.55 + pow(lgNdl1, 7.0) * lgFine * 0.45
-                         + pow(lgNdl2, 3.2) * lgRim * 0.25 + pow(lgNdl2, 6.0) * lgFine * 0.18)
+        float lgSpecRaw = (pow(lgNdl1, 2.4) * lgRim * 0.75 + pow(lgNdl1, 6.5) * lgFine * 0.65
+                         + pow(lgNdl2, 2.8) * lgRim * 0.36 + pow(lgNdl2, 5.5) * lgFine * 0.28)
                          * u_lgParams.w;
 
-        // Attenuate specular on bright tiles & use soft-shoulder blend so it never clips to solid white
-        half lgSpecAmt = half(lgSpecRaw) * mix(half(0.95), half(0.18), lgOverBright);
-        half3 lgSpecCol = half3(1.0) + half3(0.07, 0.02, -0.07) * half(u_lgParams.z * (lgNdl1 - lgNdl2));
-        half3 lgOut = lgRef + (half3(1.0) - lgRef) * lgSpecCol * clamp(lgSpecAmt, half(0.0), half(0.75));
+        half lgSpecAmt = half(lgSpecRaw) * mix(half(1.0), half(0.32), lgOverBright);
+        half3 lgSpecCol = half3(1.0) + half3(0.14, 0.03, -0.14) * half(u_lgParams.z * (lgNdl1 - lgNdl2));
+        half3 lgOut = lgRef + (half3(1.0) - lgRef) * lgSpecCol * clamp(lgSpecAmt, half(0.0), half(0.85));
         outputCol = half4(clamp(lgOut, half3(0.0), half3(1.0)), 1.0);
     }
 """
