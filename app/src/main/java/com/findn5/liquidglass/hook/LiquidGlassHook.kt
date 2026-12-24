@@ -230,6 +230,51 @@ float2 lgCalcNormal(float2 p, float2 b, float r) {
                 XposedBridge.log("$TAG Failed to hook BlurConfig.getBlurRadius: ${t.message}")
             }
         }
+
+        // 3. Scale com.oplus.posteffect.BlurParam (sent over Binder to OPPO's blur service!)
+        XposedHelpers.findClassIfExists("com.oplus.posteffect.BlurParam", classLoader)?.let { clazz ->
+            try {
+                XposedHelpers.findAndHookMethod(clazz, "setBlurRadius", Int::class.javaPrimitiveType, object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        if (!curEnabled || curBlurScale >= 0.99f) return
+                        val r = param.args[0] as? Int ?: return
+                        if (r > 2) {
+                            param.args[0] = maxOf(2, (r * curBlurScale).toInt())
+                        }
+                    }
+                })
+                XposedHelpers.findAndHookMethod(clazz, "getBlurRadius", object : XC_MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        if (!curEnabled || curBlurScale >= 0.99f) return
+                        val r = param.result as? Int ?: return
+                        if (r > 2) {
+                            param.result = maxOf(2, (r * curBlurScale).toInt())
+                        }
+                    }
+                })
+                XposedBridge.log("$TAG Hooked BlurParam.setBlurRadius/getBlurRadius")
+            } catch (t: Throwable) {
+                XposedBridge.log("$TAG Failed to hook BlurParam: ${t.message}")
+            }
+        }
+
+        // 4. Scale Android internal BackgroundBlurDrawable.setBlurRadius (shade backdrop blur!)
+        XposedHelpers.findClassIfExists("com.android.internal.graphics.drawable.BackgroundBlurDrawable", classLoader)?.let { clazz ->
+            try {
+                XposedHelpers.findAndHookMethod(clazz, "setBlurRadius", Int::class.javaPrimitiveType, object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        if (!curEnabled || curBlurScale >= 0.99f) return
+                        val r = param.args[0] as? Int ?: return
+                        if (r > 2) {
+                            param.args[0] = maxOf(2, (r * curBlurScale).toInt())
+                        }
+                    }
+                })
+                XposedBridge.log("$TAG Hooked BackgroundBlurDrawable.setBlurRadius")
+            } catch (t: Throwable) {
+                XposedBridge.log("$TAG Failed to hook BackgroundBlurDrawable: ${t.message}")
+            }
+        }
     }
 
     private fun hookLiveConfigReceiver() {
