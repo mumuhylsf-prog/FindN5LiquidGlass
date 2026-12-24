@@ -226,102 +226,115 @@ float2 lgCalcNormal(float2 p, float2 b, float r) {
     }
 
     private fun hookShaderBuilder(classLoader: ClassLoader) {
-        try {
-            val clazz = XposedHelpers.findClass(
-                "com.oplus.posteffect.agsl.BlurDrawableShaderBaseStringKt",
-                classLoader
-            )
-            XposedBridge.hookAllMethods(clazz, "buildShaderString", object : XC_MethodHook() {
-                override fun afterHookedMethod(param: MethodHookParam) {
-                    val sb = param.args.firstOrNull() as? StringBuilder ?: return
-                    val original = sb.toString()
+        val builderHook = object : XC_MethodHook() {
+            override fun afterHookedMethod(param: MethodHookParam) {
+                val sb = param.args.firstOrNull() as? StringBuilder ?: return
+                val original = sb.toString()
 
-                    // Only patch shaders that contain ALL required OPPO live-blur symbols
-                    if (!original.contains("uniBDFBitmap") ||
-                        !original.contains("uMatrix") ||
-                        !original.contains("uMatrixParams") ||
-                        !original.contains("matrixScale") ||
-                        !original.contains("matrixTrans") ||
-                        !original.contains("rectData") ||
-                        !original.contains("inputColor") ||
-                        !original.contains(MAIN_SIGNATURE) ||
-                        !original.contains(INJECT_ANCHOR) ||
-                        original.contains("u_lgParams")
-                    ) {
-                        return
-                    }
-
-                    val mainIdx = original.indexOf(MAIN_SIGNATURE)
-                    val anchorIdx = original.indexOf(INJECT_ANCHOR, startIndex = mainIdx)
-                    if (mainIdx < 0 || anchorIdx < 0) return
-
-                    val insertAfterAnchor = anchorIdx + INJECT_ANCHOR.length
-                    val patched = buildString(original.length + 2400) {
-                        append(original, 0, mainIdx)
-                        append(AGSL_HEADER_AND_HELPERS)
-                        append('\n')
-                        append(original, mainIdx, insertAfterAnchor)
-                        append('\n')
-                        append(AGSL_REFRACT_BODY)
-                        append(original, insertAfterAnchor, original.length)
-                    }
-
-                    // Pre-validate AGSL compilation (cached by hash) so no card ever fails to render
-                    val key = patched.hashCode()
-                    val isValid = validatedShaderCache.getOrPut(key) {
-                        try {
-                            RuntimeShader(patched)
-                            true
-                        } catch (e: Throwable) {
-                            XposedBridge.log("$TAG Skip incompatible shader variant: ${e.message}")
-                            false
-                        }
-                    }
-                    if (!isValid) return
-
-                    sb.setLength(0)
-                    sb.append(patched)
+                // Only patch shaders that contain ALL required OPPO live-blur symbols
+                if (!original.contains("uniBDFBitmap") ||
+                    !original.contains("uMatrix") ||
+                    !original.contains("uMatrixParams") ||
+                    !original.contains("matrixScale") ||
+                    !original.contains("matrixTrans") ||
+                    !original.contains("rectData") ||
+                    !original.contains("inputColor") ||
+                    !original.contains(MAIN_SIGNATURE) ||
+                    !original.contains(INJECT_ANCHOR) ||
+                    original.contains("u_lgParams")
+                ) {
+                    return
                 }
-            })
-            XposedBridge.log("$TAG Hooked BlurDrawableShaderBaseStringKt.buildShaderString")
-        } catch (t: Throwable) {
-            XposedBridge.log("$TAG Failed to hook buildShaderString: ${t.message}")
+
+                val mainIdx = original.indexOf(MAIN_SIGNATURE)
+                val anchorIdx = original.indexOf(INJECT_ANCHOR, startIndex = mainIdx)
+                if (mainIdx < 0 || anchorIdx < 0) return
+
+                val insertAfterAnchor = anchorIdx + INJECT_ANCHOR.length
+                val patched = buildString(original.length + 2400) {
+                    append(original, 0, mainIdx)
+                    append(AGSL_HEADER_AND_HELPERS)
+                    append('\n')
+                    append(original, mainIdx, insertAfterAnchor)
+                    append('\n')
+                    append(AGSL_REFRACT_BODY)
+                    append(original, insertAfterAnchor, original.length)
+                }
+
+                // Pre-validate AGSL compilation (cached by hash) so no card ever fails to render
+                val key = patched.hashCode()
+                val isValid = validatedShaderCache.getOrPut(key) {
+                    try {
+                        RuntimeShader(patched)
+                        true
+                    } catch (e: Throwable) {
+                        XposedBridge.log("$TAG Skip incompatible shader variant: ${e.message}")
+                        false
+                    }
+                }
+                if (!isValid) return
+
+                sb.setLength(0)
+                sb.append(patched)
+            }
+        }
+
+        // SystemUI (unobfuscated) + ColorOS 17 Launcher (R8-obfuscated to com.oplus.posteffect.agsl.a.a)
+        val candidates = listOf(
+            "com.oplus.posteffect.agsl.BlurDrawableShaderBaseStringKt" to "buildShaderString",
+            "com.oplus.posteffect.agsl.a" to "a"
+        )
+        for ((clsName, methodName) in candidates) {
+            val clazz = XposedHelpers.findClassIfExists(clsName, classLoader) ?: continue
+            XposedBridge.hookAllMethods(clazz, methodName, builderHook)
+            XposedBridge.log("$TAG Hooked shader builder: $clsName.$methodName")
         }
     }
 
     private fun hookDrawableShaderUniforms(classLoader: ClassLoader) {
-        try {
-            val clazz = XposedHelpers.findClass(
-                "com.oplus.posteffect.agsl.DrawableShader",
-                classLoader
-            )
-            XposedHelpers.findAndHookMethod(
-                clazz,
-                "setBaseUniform",
-                RuntimeShader::class.java,
-                object : XC_MethodHook() {
-                    override fun afterHookedMethod(param: MethodHookParam) {
-                        val shader = param.args.firstOrNull() as? RuntimeShader ?: return
-                        syncFromPrefsIfNeeded()
-                        pushLiquidGlassUniforms(shader, configVersion.get())
-                    }
-                }
-            )
-            // Also refresh lazily whenever DrawableShader hands out its cached RuntimeShader
-            val onGetShader = object : XC_MethodHook() {
-                override fun afterHookedMethod(param: MethodHookParam) {
-                    val shader = param.result as? RuntimeShader ?: return
-                    val ver = configVersion.get()
-                    if (shaderVersions[shader] != ver) {
-                        pushLiquidGlassUniforms(shader, ver)
-                    }
+        val onArgShader = object : XC_MethodHook() {
+            override fun afterHookedMethod(param: MethodHookParam) {
+                val shader = param.args.firstOrNull() as? RuntimeShader ?: return
+                syncFromPrefsIfNeeded()
+                pushLiquidGlassUniforms(shader, configVersion.get())
+            }
+        }
+        val onResultShader = object : XC_MethodHook() {
+            override fun afterHookedMethod(param: MethodHookParam) {
+                val shader = param.result as? RuntimeShader ?: return
+                val ver = configVersion.get()
+                if (shaderVersions[shader] != ver) {
+                    pushLiquidGlassUniforms(shader, ver)
                 }
             }
-            XposedBridge.hookAllMethods(clazz, "getShaderDirect", onGetShader)
-            XposedBridge.hookAllMethods(clazz, "getShaderOrNull", onGetShader)
-            XposedBridge.log("$TAG Hooked DrawableShader uniforms & live refresh")
-        } catch (t: Throwable) {
-            XposedBridge.log("$TAG Failed to hook DrawableShader: ${t.message}")
+        }
+
+        // 1. SystemUI DrawableShader (unobfuscated)
+        XposedHelpers.findClassIfExists("com.oplus.posteffect.agsl.DrawableShader", classLoader)?.let { clazz ->
+            try {
+                XposedHelpers.findAndHookMethod(clazz, "setBaseUniform", RuntimeShader::class.java, onArgShader)
+                XposedBridge.hookAllMethods(clazz, "getShaderDirect", onResultShader)
+                XposedBridge.hookAllMethods(clazz, "getShaderOrNull", onResultShader)
+                XposedBridge.log("$TAG Hooked SystemUI DrawableShader uniforms & live refresh")
+            } catch (t: Throwable) {
+                XposedBridge.log("$TAG Failed to hook SystemUI DrawableShader: ${t.message}")
+            }
+        }
+
+        // 2. ColorOS 17 Launcher DrawableShader (R8-obfuscated to com.oplus.posteffect.agsl.b)
+        XposedHelpers.findClassIfExists("com.oplus.posteffect.agsl.b", classLoader)?.let { clazz ->
+            try {
+                for (m in clazz.declaredMethods) {
+                    if (m.parameterTypes.firstOrNull() == RuntimeShader::class.java) {
+                        XposedBridge.hookMethod(m, onArgShader)
+                    } else if (m.returnType == RuntimeShader::class.java) {
+                        XposedBridge.hookMethod(m, onResultShader)
+                    }
+                }
+                XposedBridge.log("$TAG Hooked Launcher agsl.b uniforms & live refresh")
+            } catch (t: Throwable) {
+                XposedBridge.log("$TAG Failed to hook Launcher agsl.b: ${t.message}")
+            }
         }
     }
 
