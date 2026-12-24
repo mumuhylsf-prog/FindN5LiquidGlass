@@ -41,6 +41,9 @@ class LiquidTabFixHook : XposedModule() {
         private const val BILI_MAIN_ACTIVITY = "tv.danmaku.bili.MainActivityV2"
         private const val BILI_STORY_ACTIVITY = "com.bilibili.video.story.StoryVideoActivity"
 
+        private const val GLASS_HOST_CLASS = "io.github.offlineglass.hook.GlassHostLayout"
+        private const val BILI_NAV_STATE_CLASS =
+            "io.github.offlineglass.hook.adapters.bilibili.BilibiliNavigationState"
         private const val BILI_TOP_OVERLAY_CLASS =
             "io.github.offlineglass.hook.adapters.bilibili.BilibiliHomeLayoutHooks\$Overlay"
         private const val BILI_TOP_SESSION_CLASS =
@@ -107,6 +110,8 @@ class LiquidTabFixHook : XposedModule() {
 
     private val biliSessionHooked = AtomicBoolean(false)
     private val biliOverlayTouchShielded = AtomicBoolean(false)
+    private val biliNavStateHooked = AtomicBoolean(false)
+    private val trackedBiliTab = Collections.synchronizedMap(WeakHashMap<Any, Int>())
 
     private fun logInfo(msg: String) {
         try {
@@ -126,18 +131,23 @@ class LiquidTabFixHook : XposedModule() {
         val isDualUser = (userId == 999)
 
         try {
-            // 1. Synchronous catch on View.onAttachedToWindow ONLY for Bilibili top-bar Overlay
+            // 1. Synchronous catch on View.onAttachedToWindow for Bilibili Overlay & GlassHostLayout
             if (pkg == BILI_PKG) {
                 val onAttached = View::class.java.getDeclaredMethod("onAttachedToWindow")
                 hook(onAttached)
                     .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                     .intercept { chain ->
                         val v = chain.thisObject as? View
-                        if (v != null && v.javaClass.name == BILI_TOP_OVERLAY_CLASS) {
-                            if (isPrimaryUser) {
-                                disableBiliTopOverlayAndSession(v)
-                            } else if (isDualUser) {
-                                shieldDualOverlayTouch(v)
+                        if (v != null) {
+                            val cname = v.javaClass.name
+                            if (cname == BILI_TOP_OVERLAY_CLASS) {
+                                if (isPrimaryUser) {
+                                    disableBiliTopOverlayAndSession(v)
+                                } else if (isDualUser) {
+                                    shieldDualOverlayTouch(v)
+                                }
+                            } else if (cname == GLASS_HOST_CLASS) {
+                                hookBiliNavStateSelection(v)
                             }
                         }
                         chain.proceed()
@@ -164,9 +174,107 @@ class LiquidTabFixHook : XposedModule() {
                     res
                 }
 
-            logInfo("Loaded v1.0.10 for $pkg (userId=$userId)")
+            logInfo("Loaded v1.0.11 for $pkg (userId=$userId)")
         } catch (t: Throwable) {
             logInfo("Failed to hook $pkg: ${t.message}")
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Fix Bilibili 9.24.0 bottom indicator snap-back to index 0:
+    // Bilibili 9.24.0 uses HomeFrameFragment instead of an outer ViewPager,
+    // so LiquidTab's BilibiliNavigationState.resolveSelectedIndex reads 0 from
+    // an inner ViewPager. Track the selected tab & cross-check home page visibility.
+    // -------------------------------------------------------------------------
+    private fun hookBiliNavStateSelection(glassHost: View) {
+        if (!biliNavStateHooked.compareAndSet(false, true)) return
+        try {
+            val cl = glassHost.javaClass.classLoader ?: return
+            val navCls = Class.forName(BILI_NAV_STATE_CLASS, false, cl)
+
+            val onReq = navCls.getDeclaredMethod(
+                "onNavigationSelectionRequested",
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+                Long::class.javaPrimitiveType
+            )
+            hook(onReq)
+                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                .intercept { chain ->
+                    val state = chain.thisObject
+                    val idx = (chain.getArg(0) as? Int) ?: -1
+                    if (state != null && idx >= 0 && idx != 2) {
+                        trackedBiliTab[state] = idx
+                    }
+                    chain.proceed()
+                }
+
+            val onSwitched = navCls.getDeclaredMethod(
+                "onNavigationTabSwitched",
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+                Long::class.javaPrimitiveType
+            )
+            hook(onSwitched)
+                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                .intercept { chain ->
+                    val state = chain.thisObject
+                    val idx = (chain.getArg(0) as? Int) ?: -1
+                    if (state != null && idx >= 0 && idx != 2) {
+                        trackedBiliTab[state] = idx
+                    }
+                    chain.proceed()
+                }
+
+            val performTap = navCls.getDeclaredMethod(
+                "performTap",
+                View::class.java,
+                ViewGroup::class.java,
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType
+            )
+            hook(performTap)
+                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                .intercept { chain ->
+                    val state = chain.thisObject
+                    val idx = (chain.getArg(2) as? Int) ?: -1
+                    if (state != null && idx >= 0 && idx != 2) {
+                        trackedBiliTab[state] = idx
+                    }
+                    chain.proceed()
+                }
+
+            val resolveSel = navCls.getDeclaredMethod(
+                "resolveSelectedIndex",
+                ViewGroup::class.java,
+                Int::class.javaPrimitiveType
+            )
+            hook(resolveSel)
+                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                .intercept { chain ->
+                    val orig = chain.proceed() as? Int
+                    val state = chain.thisObject
+                    val source = chain.getArg(0) as? ViewGroup
+                    if (state != null && source != null) {
+                        val root = source.rootView
+                        val homePageId = source.resources.getIdentifier("primary_multi_page_layout", "id", BILI_PKG)
+                        val homePage = if (homePageId != 0) root?.findViewById<View>(homePageId) else null
+                        if (homePage != null && homePage.isShown) {
+                            trackedBiliTab[state] = 0
+                            return@intercept 0
+                        }
+                        val tracked = trackedBiliTab[state]
+                        if (tracked != null && tracked != 0 && (orig == null || orig == 0)) {
+                            return@intercept tracked
+                        }
+                    }
+                    orig
+                }
+
+            logInfo("Hooked BilibiliNavigationState selection tracking (fixes indicator snap-back)")
+        } catch (t: Throwable) {
+            biliNavStateHooked.set(false)
+            logInfo("Failed to hook BilibiliNavigationState: ${t.message}")
         }
     }
 
