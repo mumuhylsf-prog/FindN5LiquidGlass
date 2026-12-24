@@ -41,7 +41,7 @@ float2 lgCalcNormal(float2 p, float2 b, float r) {
 """
 
         private const val AGSL_REFRACT_BODY = """
-    if (u_lgParams2.y > 0.5 && u_lgParams.x > 0.001) {
+    if (u_lgParams2.y > 0.5 && u_lgParams.x > 0.001 && min(rectData.halfSize.x, rectData.halfSize.y) < 420.0) {
         float lgR = min(rectData.coner, min(rectData.halfSize.x, rectData.halfSize.y));
         float lgD = lgSdRoundBox(rectData.pos, rectData.halfSize, lgR);
         float lgEdge = max(-lgD, 0.0);
@@ -73,22 +73,27 @@ float2 lgCalcNormal(float2 p, float2 b, float r) {
             uniBDFBitmap.eval(lgMapB).b
         );
 
-        half lgLuma = dot(lgRef, half3(0.2126, 0.7152, 0.0722));
-        lgRef = mix(half3(lgLuma), lgRef, half(1.12));
-        half3 lgTintCol = mix(half3(0.95, 0.97, 1.0), half3(1.0), lgLuma);
-        lgRef = mix(lgRef, lgTintCol, half(u_lgParams2.x));
-        lgRef = mix(lgRef, inputColor.rgb, inputColor.a * half(0.45));
+        // Preserve OPPO native light/dark scrim so text contrast never washes out
+        half lgBgLuma = dot(lgRef, half3(0.2126, 0.7152, 0.0722));
+        lgRef = mix(half3(lgBgLuma), lgRef, half(1.10));
+        lgRef = mix(lgRef, inputColor.rgb, inputColor.a * half(0.82));
+
+        // Adaptive subtle tint: only add gentle sheen on dark backgrounds, avoid whiteout on bright backgrounds
+        half lgFinalLuma = dot(lgRef, half3(0.2126, 0.7152, 0.0722));
+        half lgBrightDamp = clamp(half(1.0) - max(lgFinalLuma - half(0.55), half(0.0)) * half(1.8), half(0.15), half(1.0));
+        half3 lgTintCol = mix(half3(0.92, 0.96, 1.0), half3(0.82, 0.85, 0.90), smoothstep(half(0.4), half(0.85), lgFinalLuma));
+        lgRef = mix(lgRef, lgTintCol, half(u_lgParams2.x) * lgBrightDamp * half(0.65));
 
         float lgRim = smoothstep(4.5, 0.0, lgEdge);
         float lgFine = smoothstep(1.8, 0.0, lgEdge);
-        float lgFresnel = pow(lgInvT, 3.2) * 0.24;
+        float lgFresnel = pow(lgInvT, 3.2) * 0.20;
         float2 lgL = normalize(float2(0.65, 0.76));
         float lgNdl1 = max(dot(lgN, -lgL), 0.0);
         float lgNdl2 = max(dot(lgN,  lgL), 0.0);
 
-        float lgSpec = (pow(lgNdl1, 2.2) * lgRim * 0.90 + pow(lgNdl1, 6.0) * lgFine * 0.70
-                      + pow(lgNdl2, 2.8) * lgRim * 0.42 + pow(lgNdl2, 5.0) * lgFine * 0.30
-                      + lgFresnel * (0.35 + 0.65 * lgNdl1)) * u_lgParams.w;
+        float lgSpec = (pow(lgNdl1, 2.2) * lgRim * 0.85 + pow(lgNdl1, 6.0) * lgFine * 0.65
+                      + pow(lgNdl2, 2.8) * lgRim * 0.38 + pow(lgNdl2, 5.0) * lgFine * 0.28
+                      + lgFresnel * (0.35 + 0.65 * lgNdl1)) * u_lgParams.w * float(lgBrightDamp);
 
         half3 lgSpecCol = half3(1.0) + half3(0.08, 0.02, -0.08) * half(u_lgParams.z * (lgNdl1 - lgNdl2));
         outputCol = half4(clamp(lgRef + lgSpecCol * half(lgSpec), half3(0.0), half3(1.0)), 1.0);
@@ -102,7 +107,6 @@ float2 lgCalcNormal(float2 p, float2 b, float r) {
 
     private fun getPrefs(): XSharedPreferences {
         val existing = prefs ?: XSharedPreferences(MODULE_PKG, GlassConfig.PREFS_NAME).also {
-            it.makeWorldReadable()
             prefs = it
         }
         val now = System.currentTimeMillis()
