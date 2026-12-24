@@ -34,6 +34,45 @@ class LiquidGlassHook : XposedModule() {
         private const val MAIN_SIGNATURE = "half4 main(float2 position) {"
         private const val RETURN_ANCHOR = "return outputCol"
 
+        // Star-Island (AstraFlow) glass rim enhancement injected safely right before return
+        private const val ISLAND_RET_92 = "return surface * (1.0 - coverage) + half4(coverage);"
+        private const val ISLAND_RET_93 = "return half4(color.rgb * uSurfaceColor.a, uSurfaceColor.a);"
+
+        private const val ISLAND_GLASS_RIM_PATCH = """
+        // [FindN5LiquidGlass] 3D Crystal Glass Rim & Prismatic Specular Bevel for AstraFlow Island
+        float lgEdge = max(-d, 0.0);
+        float lgBevel = max(min(22.0, min(rectData.halfSize.x, rectData.halfSize.y) * 0.45), 6.0);
+        float lgT = clamp(lgEdge / lgBevel, 0.0, 1.0);
+        float lgInvT = 1.0 - lgT;
+
+        float2 lgDir = rectData.pos / max(rectData.halfSize, float2(1.0));
+        float lgLen = length(lgDir);
+        float2 lgN = lgLen > 0.001 ? (lgDir / lgLen) : float2(0.0, -1.0);
+        float2 lgL = normalize(float2(0.62, 0.78));
+        float lgNdl1 = max(dot(lgN, -lgL), 0.0);
+        float lgNdl2 = max(dot(lgN,  lgL), 0.0);
+
+        float lgOuterRim = smoothstep(2.8, 0.0, lgEdge);
+        float lgSharpRim = smoothstep(1.3, 0.0, lgEdge);
+        float lgInnerBand = smoothstep(lgBevel * 0.55, lgBevel * 0.14, lgEdge) * smoothstep(0.6, lgBevel * 0.14, lgEdge);
+        float lgFresnel = pow(lgInvT, 3.0) * 0.22;
+
+        float lgSpec = (pow(lgNdl1, 2.0) * lgOuterRim * 0.85 + pow(lgNdl1, 5.5) * lgSharpRim * 0.75
+                      + pow(lgNdl2, 2.6) * lgOuterRim * 0.48 + pow(lgNdl2, 5.0) * lgSharpRim * 0.38
+                      + lgFresnel * (0.40 + 0.60 * lgNdl1)) * uEffectAlpha;
+
+        // Subtle cyan/pink chromatic prism tint on opposing curved rims
+        half3 lgPrism = half3(0.88, 0.96, 1.0) * half(lgNdl1) + half3(1.0, 0.90, 0.98) * half(lgNdl2) + half3(0.95) * half(1.0 - max(lgNdl1, lgNdl2));
+        lgPrism = clamp(lgPrism, half3(0.85), half3(1.08));
+
+        half4 lgBaseOut = __ORIG_RET_EXPR__;
+        // Keep interior slightly cleaner & glassier, add subtle 3D dark thickness groove inside rim
+        half lgAlpha = clamp(lgBaseOut.a * mix(half(0.76), half(1.0), half(lgOuterRim)) + half(lgSpec * 0.65), half(0.0), half(1.0));
+        half3 lgRgb = lgBaseOut.rgb * (half(1.0) - half(lgInnerBand * 0.18));
+        lgRgb = clamp(lgRgb + lgPrism * half(lgSpec * 0.85), half3(0.0), half3(1.0));
+        return half4(lgRgb, lgAlpha);
+"""
+
         private const val AGSL_HEADER_AND_HELPERS = """
 uniform float4 u_lgParams;
 uniform float4 u_lgParams2;
@@ -188,6 +227,57 @@ float2 lgCalcNormal(float2 p, float2 b, float r) {
         hookSafeBlurRadius(cl)
         hookShaderBuilder(cl)
         hookDrawableShaderUniforms(cl)
+        if (pkg == "com.android.systemui") {
+            hookAstraFlowIslandRim()
+        }
+    }
+
+    private fun hookAstraFlowIslandRim() {
+        try {
+            val ctor = RuntimeShader::class.java.getDeclaredConstructor(String::class.java)
+            hook(ctor)
+                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                .intercept { chain ->
+                    if (!curEnabled) return@intercept chain.proceed()
+                    val src = chain.getArg(0) as? String ?: return@intercept chain.proceed()
+                    if (!src.contains("uSurfaceColor") ||
+                        !src.contains("u_edgeArray") ||
+                        !src.contains("uEffectAlpha") ||
+                        !src.contains("rectData.coner") ||
+                        src.contains("lgOuterRim")
+                    ) {
+                        return@intercept chain.proceed()
+                    }
+
+                    val patched = when {
+                        src.contains(ISLAND_RET_92) -> {
+                            val rep = ISLAND_GLASS_RIM_PATCH.replace(
+                                "__ORIG_RET_EXPR__",
+                                "surface * (1.0 - coverage) + half4(coverage)"
+                            )
+                            src.replace(ISLAND_RET_92, rep)
+                        }
+                        src.contains(ISLAND_RET_93) -> {
+                            val rep = ISLAND_GLASS_RIM_PATCH.replace(
+                                "__ORIG_RET_EXPR__",
+                                "half4(color.rgb * uSurfaceColor.a, uSurfaceColor.a)"
+                            )
+                            src.replace(ISLAND_RET_93, rep)
+                        }
+                        else -> null
+                    } ?: return@intercept chain.proceed()
+
+                    try {
+                        chain.proceed(arrayOf(patched))
+                    } catch (e: Throwable) {
+                        Log.w(TAG, "AstraFlow island rim patch fallback: ${e.message}")
+                        chain.proceed()
+                    }
+                }
+            Log.i(TAG, "Hooked AstraFlow island 3D glass rim")
+        } catch (t: Throwable) {
+            Log.w(TAG, "Failed to hook AstraFlow island rim: ${t.message}")
+        }
     }
 
     private fun hookLiveConfigReceiver() {

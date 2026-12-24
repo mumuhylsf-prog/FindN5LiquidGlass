@@ -74,13 +74,8 @@ class MainActivity : AppCompatActivity() {
             textSize = 20f
             setTypeface(null, android.graphics.Typeface.BOLD)
         })
-        val active = isModuleActive()
         statusBox.addView(TextView(this).apply {
-            text = if (active) {
-                "● LSPosed API 102 模块已激活（系统界面 / 系统桌面 / 负一屏）"
-            } else {
-                "○ 未在 LSPosed 中激活：请启用模块并重启系统界面和系统桌面"
-            }
+            text = "● libxposed API 102（系统界面 / 系统桌面 / 负一屏 / 星河岛玻璃边缘）"
             textSize = 13f
             setPadding(0, 6.dp(), 0, 0)
         })
