@@ -238,6 +238,68 @@ float2 lgCalcNormal(float2 p, float2 b, float r) {
         hookDrawableShaderUniforms(cl)
         if (pkg == "com.android.systemui") {
             hookAstraFlowIslandRim()
+        } else if (pkg == "com.android.launcher") {
+            hookLauncherTaskbarGlass(cl)
+        }
+    }
+
+    private fun hookLauncherTaskbarGlass(classLoader: ClassLoader) {
+        // 1. Scale Taskbar BlurProperties blurRadius with curBlurScale
+        loadClassOrNull(
+            classLoader,
+            "com.android.launcher3.taskbar.background.TransientTaskbarBlurBackgroundView\$BlurProperties"
+        )?.let { propsCls ->
+            try {
+                val setter = propsCls.getDeclaredMethod("setBlurRadius", Int::class.javaPrimitiveType)
+                safeHook(setter) { chain ->
+                    if (curEnabled && curBlurScale < 0.99f) {
+                        val r = chain.getArg(0) as? Int
+                        if (r != null && r > 0) {
+                            val newR = if (curBlurScale <= 0.01f) 0 else maxOf(2, (r * curBlurScale).toInt())
+                            return@safeHook chain.proceed(arrayOf(newR))
+                        }
+                    }
+                    chain.proceed()
+                }
+                Log.i(TAG, "Hooked Taskbar BlurProperties.setBlurRadius")
+            } catch (t: Throwable) {
+                Log.w(TAG, "Failed to hook Taskbar BlurProperties: ${t.message}")
+            }
+        }
+
+        // 2. Reduce muddy grey blendColorAlpha & keep stroke/shadow crisp on Taskbar glass
+        loadClassOrNull(
+            classLoader,
+            "com.android.launcher3.taskbar.background.TransientTaskbarBlurBackgroundView"
+        )?.let { tbCls ->
+            try {
+                val blendField = tbCls.getDeclaredField("blendColorAlpha").apply { isAccessible = true }
+                val strokeField = tbCls.getDeclaredField("enableStrokeAndShadow").apply { isAccessible = true }
+                for (m in tbCls.declaredMethods) {
+                    if (m.name == "onApplyBlurProperties" || m.name == "updateBackgroundView") {
+                        safeHook(m) { chain ->
+                            if (curEnabled) {
+                                try {
+                                    val target = chain.thisObject
+                                    if (target != null) {
+                                        val curAlpha = blendField.getFloat(target)
+                                        val maxAllowed = (curTint * 0.9f).coerceIn(0.04f, 0.35f)
+                                        if (curAlpha > maxAllowed) {
+                                            blendField.setFloat(target, maxAllowed)
+                                        }
+                                        strokeField.setBoolean(target, true)
+                                    }
+                                } catch (_: Throwable) {
+                                }
+                            }
+                            chain.proceed()
+                        }
+                    }
+                }
+                Log.i(TAG, "Hooked TransientTaskbarBlurBackgroundView glass clarity")
+            } catch (t: Throwable) {
+                Log.w(TAG, "Failed to hook TransientTaskbarBlurBackgroundView: ${t.message}")
+            }
         }
     }
 
