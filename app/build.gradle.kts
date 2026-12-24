@@ -11,8 +11,8 @@ android {
         applicationId = "com.findn5.liquidglass"
         minSdk = 34
         targetSdk = 35
-        versionCode = 7
-        versionName = "1.0.6-findn5"
+        versionCode = 8
+        versionName = "1.0.7-findn5"
     }
 
     signingConfigs {

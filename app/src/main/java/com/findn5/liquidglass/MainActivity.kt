@@ -24,12 +24,14 @@ class MainActivity : AppCompatActivity() {
     private lateinit var sliderDispersion: Slider
     private lateinit var sliderSpecular: Slider
     private lateinit var sliderTint: Slider
+    private lateinit var sliderBlurScale: Slider
 
     private lateinit var tvRefraction: TextView
     private lateinit var tvBevel: TextView
     private lateinit var tvDispersion: TextView
     private lateinit var tvSpecular: TextView
     private lateinit var tvTint: TextView
+    private lateinit var tvBlurScale: TextView
     private lateinit var tvPresetHint: TextView
 
     private var updatingUi = false
@@ -208,6 +210,10 @@ class MainActivity : AppCompatActivity() {
             saveCustom { putFloat(GlassConfig.KEY_TINT, v) }
         }.also { sliderTint = it.first; tvTint = it.second }
 
+        addSliderRow("系统预模糊比例 (越小越清澈透明)", 0.05f, 1.0f, 0.01f) { v ->
+            saveCustom { putFloat(GlassConfig.KEY_BLUR_SCALE, v) }
+        }.also { sliderBlurScale = it.first; tvBlurScale = it.second }
+
         sliderCard.addView(sliderBox)
         container.addView(sliderCard)
 
@@ -243,6 +249,7 @@ class MainActivity : AppCompatActivity() {
             putExtra(GlassConfig.KEY_DISPERSION, prefs.getFloat(GlassConfig.KEY_DISPERSION, def.dispersion))
             putExtra(GlassConfig.KEY_SPECULAR, prefs.getFloat(GlassConfig.KEY_SPECULAR, def.specular))
             putExtra(GlassConfig.KEY_TINT, prefs.getFloat(GlassConfig.KEY_TINT, def.tint))
+            putExtra(GlassConfig.KEY_BLUR_SCALE, prefs.getFloat(GlassConfig.KEY_BLUR_SCALE, def.blurScale))
         }
         sendBroadcast(intent)
     }
@@ -256,6 +263,7 @@ class MainActivity : AppCompatActivity() {
             .putFloat(GlassConfig.KEY_DISPERSION, preset.dispersion)
             .putFloat(GlassConfig.KEY_SPECULAR, preset.specular)
             .putFloat(GlassConfig.KEY_TINT, preset.tint)
+            .putFloat(GlassConfig.KEY_BLUR_SCALE, preset.blurScale)
             .commit()
         broadcastCurrentConfig()
         refreshUiFromPrefs()
@@ -281,6 +289,7 @@ class MainActivity : AppCompatActivity() {
         val dispersion = prefs.getFloat(GlassConfig.KEY_DISPERSION, def.dispersion)
         val specular = prefs.getFloat(GlassConfig.KEY_SPECULAR, def.specular)
         val tint = prefs.getFloat(GlassConfig.KEY_TINT, def.tint)
+        val blurScale = prefs.getFloat(GlassConfig.KEY_BLUR_SCALE, def.blurScale)
 
         val presetName = GlassConfig.ALL_PRESETS.find { it.id == presetId }?.name ?: "自定义微调"
         tvPresetHint.text = "当前生效：$presetName" + if (!enabled) "（已关闭）" else "（改完无需重启，切一下流体云/控制中心即刷新）"
@@ -290,12 +299,14 @@ class MainActivity : AppCompatActivity() {
         sliderDispersion.value = dispersion.coerceIn(0f, 0.8f)
         sliderSpecular.value = specular.coerceIn(0f, 1.4f)
         sliderTint.value = tint.coerceIn(0f, 0.5f)
+        sliderBlurScale.value = blurScale.coerceIn(0.05f, 1.0f)
 
         tvRefraction.text = String.format(Locale.US, "%.2f", refraction)
         tvBevel.text = String.format(Locale.US, "%.0f px", bevel)
         tvDispersion.text = String.format(Locale.US, "%.2f", dispersion)
         tvSpecular.text = String.format(Locale.US, "%.2f", specular)
         tvTint.text = String.format(Locale.US, "%.2f", tint)
+        tvBlurScale.text = String.format(Locale.US, "%d%%", (blurScale * 100).toInt())
         updatingUi = false
     }
 }

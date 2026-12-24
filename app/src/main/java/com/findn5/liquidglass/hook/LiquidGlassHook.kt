@@ -139,6 +139,7 @@ float2 lgCalcNormal(float2 p, float2 b, float r) {
     @Volatile private var curDispersion: Float = GlassConfig.PRESET_IOS26.dispersion
     @Volatile private var curSpecular: Float = GlassConfig.PRESET_IOS26.specular
     @Volatile private var curTint: Float = GlassConfig.PRESET_IOS26.tint
+    @Volatile private var curBlurScale: Float = GlassConfig.PRESET_IOS26.blurScale
     @Volatile private var receivedBroadcast: Boolean = false
 
     private val configVersion = AtomicLong(1L)
@@ -160,6 +161,7 @@ float2 lgCalcNormal(float2 p, float2 b, float r) {
             curDispersion = p.getFloat(GlassConfig.KEY_DISPERSION, def.dispersion)
             curSpecular = p.getFloat(GlassConfig.KEY_SPECULAR, def.specular)
             curTint = p.getFloat(GlassConfig.KEY_TINT, def.tint)
+            curBlurScale = p.getFloat(GlassConfig.KEY_BLUR_SCALE, def.blurScale)
             configVersion.incrementAndGet()
         } catch (_: Throwable) {
         }
@@ -185,8 +187,49 @@ float2 lgCalcNormal(float2 p, float2 b, float r) {
 
         syncFromPrefsIfNeeded()
         hookLiveConfigReceiver()
+        hookPreBlurRadius(lpparam.classLoader)
         hookShaderBuilder(lpparam.classLoader)
         hookDrawableShaderUniforms(lpparam.classLoader)
+    }
+
+    private fun hookPreBlurRadius(classLoader: ClassLoader) {
+        // 1. Scale down OPPO's pre-blur radius array when generating uniBDFBitmap
+        XposedHelpers.findClassIfExists("com.oplus.posteffect.manager.BlurDrawableManager", classLoader)?.let { clazz ->
+            try {
+                XposedBridge.hookAllMethods(clazz, "blurBuffers", object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        if (!curEnabled || curBlurScale >= 0.99f) return
+                        val radii = param.args.getOrNull(1) as? FloatArray ?: return
+                        val scaled = FloatArray(radii.size) { i ->
+                            val r = radii[i]
+                            if (r > 1.5f) maxOf(1.5f, r * curBlurScale) else r
+                        }
+                        param.args[1] = scaled
+                    }
+                })
+                XposedBridge.log("$TAG Hooked BlurDrawableManager.blurBuffers for clear glass")
+            } catch (t: Throwable) {
+                XposedBridge.log("$TAG Failed to hook BlurDrawableManager.blurBuffers: ${t.message}")
+            }
+        }
+
+        // 2. Also scale BlurConfig.getBlurRadius() for card/capsule blurability
+        XposedHelpers.findClassIfExists("com.oplusos.systemui.common.blurability.BlurConfig", classLoader)?.let { clazz ->
+            try {
+                XposedHelpers.findAndHookMethod(clazz, "getBlurRadius", object : XC_MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        if (!curEnabled || curBlurScale >= 0.99f) return
+                        val r = param.result as? Int ?: return
+                        if (r > 2) {
+                            param.result = maxOf(2, (r * curBlurScale).toInt())
+                        }
+                    }
+                })
+                XposedBridge.log("$TAG Hooked BlurConfig.getBlurRadius for clear glass")
+            } catch (t: Throwable) {
+                XposedBridge.log("$TAG Failed to hook BlurConfig.getBlurRadius: ${t.message}")
+            }
+        }
     }
 
     private fun hookLiveConfigReceiver() {
@@ -209,6 +252,7 @@ float2 lgCalcNormal(float2 p, float2 b, float r) {
                                 curDispersion = intent.getFloatExtra(GlassConfig.KEY_DISPERSION, def.dispersion)
                                 curSpecular = intent.getFloatExtra(GlassConfig.KEY_SPECULAR, def.specular)
                                 curTint = intent.getFloatExtra(GlassConfig.KEY_TINT, def.tint)
+                                curBlurScale = intent.getFloatExtra(GlassConfig.KEY_BLUR_SCALE, def.blurScale)
                                 receivedBroadcast = true
                                 val newVer = configVersion.incrementAndGet()
                                 // Immediately refresh every tracked live RuntimeShader
