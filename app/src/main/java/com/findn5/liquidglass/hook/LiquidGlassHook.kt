@@ -38,10 +38,15 @@ class LiquidGlassHook : XposedModule() {
         private const val ISLAND_RET_92 = "return surface * (1.0 - coverage) + half4(coverage);"
         private const val ISLAND_RET_93 = "return half4(color.rgb * uSurfaceColor.a, uSurfaceColor.a);"
 
+        private const val ISLAND_HEADER = """
+uniform float4 u_lgParams;
+uniform float4 u_lgParams2;
+"""
+
         private const val ISLAND_GLASS_RIM_PATCH = """
         // [FindN5LiquidGlass] 3D Crystal Glass Rim & Prismatic Specular Bevel for AstraFlow Island
         float lgEdge = max(-d, 0.0);
-        float lgBevel = max(min(22.0, min(rectData.halfSize.x, rectData.halfSize.y) * 0.45), 6.0);
+        float lgBevel = max(min(u_lgParams.y, min(rectData.halfSize.x, rectData.halfSize.y) * 0.45), 6.0);
         float lgT = clamp(lgEdge / lgBevel, 0.0, 1.0);
         float lgInvT = 1.0 - lgT;
 
@@ -59,17 +64,22 @@ class LiquidGlassHook : XposedModule() {
 
         float lgSpec = (pow(lgNdl1, 2.0) * lgOuterRim * 0.85 + pow(lgNdl1, 5.5) * lgSharpRim * 0.75
                       + pow(lgNdl2, 2.6) * lgOuterRim * 0.48 + pow(lgNdl2, 5.0) * lgSharpRim * 0.38
-                      + lgFresnel * (0.40 + 0.60 * lgNdl1)) * uEffectAlpha;
+                      + lgFresnel * (0.40 + 0.60 * lgNdl1)) * uEffectAlpha * u_lgParams.w * u_lgParams2.y;
 
-        // Subtle cyan/pink chromatic prism tint on opposing curved rims
-        half3 lgPrism = half3(0.88, 0.96, 1.0) * half(lgNdl1) + half3(1.0, 0.90, 0.98) * half(lgNdl2) + half3(0.95) * half(1.0 - max(lgNdl1, lgNdl2));
-        lgPrism = clamp(lgPrism, half3(0.85), half3(1.08));
+        // Chromatic prism tint controlled by Dispersion slider (u_lgParams.z)
+        float lgDispAmt = clamp(u_lgParams.z * 1.4, 0.0, 1.0);
+        half3 lgPrism = mix(
+            half3(1.0),
+            clamp(half3(0.84, 0.96, 1.0) * half(lgNdl1) + half3(1.0, 0.86, 0.98) * half(lgNdl2) + half3(0.95) * half(1.0 - max(lgNdl1, lgNdl2)), half3(0.80), half3(1.10)),
+            half(lgDispAmt)
+        );
 
         half4 lgBaseOut = __ORIG_RET_EXPR__;
-        // Keep interior slightly cleaner & glassier, add subtle 3D dark thickness groove inside rim
-        half lgAlpha = clamp(lgBaseOut.a * mix(half(0.76), half(1.0), half(lgOuterRim)) + half(lgSpec * 0.65), half(0.0), half(1.0));
-        half3 lgRgb = lgBaseOut.rgb * (half(1.0) - half(lgInnerBand * 0.18));
-        lgRgb = clamp(lgRgb + lgPrism * half(lgSpec * 0.85), half3(0.0), half3(1.0));
+        // Interior opacity controlled by Tint slider (u_lgParams2.x)
+        half lgBodyScale = mix(half(0.55), half(1.0), clamp(half(u_lgParams2.x * 2.2), half(0.0), half(1.0)));
+        half lgAlpha = clamp(lgBaseOut.a * mix(lgBodyScale, half(1.0), half(lgOuterRim)) + half(lgSpec * 0.60), half(0.0), half(1.0));
+        half3 lgRgb = lgBaseOut.rgb * (half(1.0) - half(lgInnerBand * 0.18 * u_lgParams2.y));
+        lgRgb = clamp(lgRgb + lgPrism * half(lgSpec * 0.82), half3(0.0), half3(1.0));
         return half4(lgRgb, lgAlpha);
 """
 
@@ -132,15 +142,12 @@ float2 lgCalcNormal(float2 p, float2 b, float r) {
 
         // Keep glass genuinely crystal-transparent; preserve:
         // 1) vivid colored active tiles (e.g. blue/green/orange toggles)
-        // 2) bright white filled progress bars (volume / brightness vertical sliders!)
+        // 2) vertical volume/brightness sliders so the progress bar is ALWAYS clearly visible!
         half3 lgOrig = outputCol.rgb;
         half lgOrigChroma = max(lgOrig.r, max(lgOrig.g, lgOrig.b)) - min(lgOrig.r, min(lgOrig.g, lgOrig.b));
         half lgColorKeep = smoothstep(half(0.14), half(0.42), lgOrigChroma) * half(0.45);
-        half lgOrigLuma = dot(lgOrig, half3(0.2126, 0.7152, 0.0722));
-        // Detect bright white slider fill (much brighter than background)
-        half lgWhiteFill = smoothstep(half(0.76), half(0.92), lgOrigLuma)
-                         * smoothstep(half(0.12), half(0.32), lgOrigLuma - lgBgLuma);
-        half lgKeep = max(lgColorKeep, lgWhiteFill * half(0.78));
+        bool lgIsVerticalSlider = rectData.halfSize.y > rectData.halfSize.x * 1.45;
+        half lgKeep = lgIsVerticalSlider ? max(lgColorKeep, half(0.82)) : lgColorKeep;
         lgRef = mix(lgRef, lgOrig, lgKeep);
 
         // Subtle 3D glass thickness dark refraction groove just inside the outer bright rim
@@ -255,20 +262,24 @@ float2 lgCalcNormal(float2 p, float2 b, float r) {
                                 "__ORIG_RET_EXPR__",
                                 "surface * (1.0 - coverage) + half4(coverage)"
                             )
-                            src.replace(ISLAND_RET_92, rep)
+                            ISLAND_HEADER + src.replace(ISLAND_RET_92, rep)
                         }
                         src.contains(ISLAND_RET_93) -> {
                             val rep = ISLAND_GLASS_RIM_PATCH.replace(
                                 "__ORIG_RET_EXPR__",
                                 "half4(color.rgb * uSurfaceColor.a, uSurfaceColor.a)"
                             )
-                            src.replace(ISLAND_RET_93, rep)
+                            ISLAND_HEADER + src.replace(ISLAND_RET_93, rep)
                         }
                         else -> null
                     } ?: return@intercept chain.proceed()
 
                     try {
-                        chain.proceed(arrayOf(patched))
+                        val res = chain.proceed(arrayOf(patched))
+                        (chain.thisObject as? RuntimeShader)?.let { sh ->
+                            pushLiquidGlassUniforms(sh, configVersion.get())
+                        }
+                        res
                     } catch (e: Throwable) {
                         Log.w(TAG, "AstraFlow island rim patch fallback: ${e.message}")
                         chain.proceed()
