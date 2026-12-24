@@ -1,10 +1,22 @@
 package com.findn5.liquidtabfix
 
 import android.app.Activity
+import android.content.res.Configuration
+import android.graphics.Canvas
+import android.graphics.ColorFilter
+import android.graphics.LinearGradient
+import android.graphics.Paint
+import android.graphics.PixelFormat
+import android.graphics.RectF
+import android.graphics.RuntimeShader
+import android.graphics.Shader
+import android.graphics.drawable.Drawable
+import android.os.Build
 import android.os.Process
 import android.os.SystemClock
 import android.util.Log
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.ViewTreeObserver
@@ -31,6 +43,9 @@ class LiquidTabFixHook : XposedModule() {
         private const val BILI_MAIN_ACTIVITY = "tv.danmaku.bili.MainActivityV2"
         private const val BILI_STORY_ACTIVITY = "com.bilibili.video.story.StoryVideoActivity"
 
+        private const val AMAP_PKG = "com.autonavi.minimap"
+        private const val AMAP_TAB_BAR_CLASS = "com.autonavi.bundle.uitemplate.tab.LiteTabBar"
+
         private const val GLASS_HOST_CLASS = "io.github.offlineglass.hook.GlassHostLayout"
         private const val BILI_TOP_OVERLAY_CLASS =
             "io.github.offlineglass.hook.adapters.bilibili.BilibiliHomeLayoutHooks\$Overlay"
@@ -38,13 +53,63 @@ class LiquidTabFixHook : XposedModule() {
             "io.github.offlineglass.hook.adapters.bilibili.BilibiliHomeLayoutHooks\$Session"
 
         private const val TAG_HIDDEN_BY_FIX = 0x5F17A801
+        private const val TAG_SINGLE_ROW_GLASS = 0x5F17A803
+
+        // Transparent crystal-rim AGSL overlay for Bilibili User 999 unfolded single-row top bar
+        // Keeps the center crystal clear so Compose text/icons remain 100% crisp & clickable
+        private const val SINGLE_ROW_GLASS_AGSL = """
+            uniform float2 uSize;
+            uniform float uRadius;
+            uniform float uDark;
+
+            float sdRoundedBox(float2 p, float2 b, float r) {
+                float2 q = abs(p) - b + float2(r);
+                return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
+            }
+
+            half4 main(float2 fragCoord) {
+                float2 halfSize = max(uSize * 0.5, float2(1.0));
+                float r = min(uRadius, min(halfSize.x, halfSize.y));
+                float2 p = fragCoord - halfSize;
+                float d = sdRoundedBox(p, halfSize - float2(1.5), r);
+                if (d > 1.0) return half4(0.0);
+
+                float edge = max(-d, 0.0);
+                float aa = smoothstep(1.0, -0.5, d);
+
+                float2 n = normalize(p / max(halfSize, float2(1.0)) + float2(0.0001));
+                float2 lightDir = normalize(float2(-0.58, -0.81));
+                float spec1 = max(dot(n, lightDir), 0.0);
+                float spec2 = max(dot(n, -lightDir), 0.0);
+
+                // Crisp liquid-glass optical bevel rim + soft inner specular sheen
+                float outerRim = smoothstep(4.2, 0.0, edge);
+                float innerBevel = smoothstep(18.0, 2.5, edge) * smoothstep(0.0, 4.0, edge);
+                float topGloss = pow(clamp(1.0 - fragCoord.y / max(uSize.y, 1.0), 0.0, 1.0), 2.8) * mix(0.14, 0.09, uDark);
+
+                // Subtle cyan-to-rose prismatic dispersion along the glass rim
+                half3 prism = mix(half3(0.72, 0.94, 1.00), half3(1.00, 0.82, 0.96), half(spec2));
+                half3 tint = mix(half3(0.95, 0.98, 1.00), half3(0.85, 0.92, 1.00), half(uDark));
+
+                float rimStr = outerRim * (0.42 + 0.58 * pow(spec1, 1.6) + 0.38 * pow(spec2, 2.0));
+                float bevelStr = innerBevel * mix(0.16, 0.13, uDark);
+
+                // Very light center veil so native single-row top bar stays bright & readable
+                float centerAlpha = mix(0.06, 0.08, uDark) + topGloss;
+                float alpha = clamp((centerAlpha + rimStr * 0.62 + bevelStr * 0.45) * aa, 0.0, 0.78);
+                half3 rgb = mix(tint, prism, half(clamp(rimStr + bevelStr, 0.0, 1.0)));
+                return half4(rgb * half(alpha), half(alpha));
+            }
+        """
     }
 
     private val attachedXhs = Collections.newSetFromMap(WeakHashMap<Activity, Boolean>())
     private val attachedBiliStory = Collections.newSetFromMap(WeakHashMap<Activity, Boolean>())
     private val attachedFoldResize = Collections.newSetFromMap(WeakHashMap<Activity, Boolean>())
+    private val attachedDualTopAdapter = Collections.newSetFromMap(WeakHashMap<Activity, Boolean>())
 
     private val biliSessionHooked = AtomicBoolean(false)
+    private val biliOverlayTouchShielded = AtomicBoolean(false)
     private val glassRefWidthHooked = AtomicBoolean(false)
 
     private fun logInfo(msg: String) {
@@ -57,16 +122,15 @@ class LiquidTabFixHook : XposedModule() {
 
     override fun onPackageReady(param: XposedModuleInterface.PackageReadyParam) {
         val pkg = param.packageName
-        if (pkg != XHS_PKG && pkg != BILI_PKG) return
+        if (pkg != XHS_PKG && pkg != BILI_PKG && pkg != AMAP_PKG) return
         if (!param.isFirstPackage) return
 
         val userId = Process.myUid() / 100000
         val isPrimaryUser = (userId == 0)
+        val isDualUser = (userId == 999)
 
         try {
-            // 1. Synchronous catch on View.onAttachedToWindow:
-            //    - Catches BilibiliHomeLayoutHooks$Overlay at any depth for User 0 BEFORE Session.suppress() runs
-            //    - Catches GlassHostLayout to hook getBottomBarReferenceWidth$app() so fold/unfold width is exact
+            // 1. Synchronous catch on View.onAttachedToWindow
             val onAttached = View::class.java.getDeclaredMethod("onAttachedToWindow")
             hook(onAttached)
                 .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
@@ -74,16 +138,20 @@ class LiquidTabFixHook : XposedModule() {
                     val v = chain.thisObject as? View
                     if (v != null) {
                         val cname = v.javaClass.name
-                        if (pkg == BILI_PKG && isPrimaryUser && cname == BILI_TOP_OVERLAY_CLASS) {
-                            disableBiliTopOverlayAndSession(v)
+                        if (pkg == BILI_PKG && cname == BILI_TOP_OVERLAY_CLASS) {
+                            if (isPrimaryUser) {
+                                disableBiliTopOverlayAndSession(v)
+                            } else if (isDualUser) {
+                                shieldDualOverlayTouch(v)
+                            }
                         } else if (cname == GLASS_HOST_CLASS) {
-                            hookGlassHostRefWidth(v)
+                            hookGlassHostRefWidth(v, pkg)
                         }
                     }
                     chain.proceed()
                 }
 
-            // 2. Hook Activity.onResume for XHS search hide, Bili story comment fix, and fold/unfold resize watcher
+            // 2. Hook Activity.onResume
             val onResume = Activity::class.java.getDeclaredMethod("onResume")
             hook(onResume)
                 .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
@@ -92,28 +160,30 @@ class LiquidTabFixHook : XposedModule() {
                     val act = chain.thisObject as? Activity
                     if (act != null) {
                         val clsName = act.javaClass.name
-                        if (clsName == BILI_MAIN_ACTIVITY || clsName == XHS_INDEX_ACTIVITY) {
-                            attachFoldResizeWatcher(act)
+                        if (pkg == AMAP_PKG || clsName == BILI_MAIN_ACTIVITY || clsName == XHS_INDEX_ACTIVITY) {
+                            attachFoldResizeWatcher(act, pkg)
                         }
                         if (pkg == XHS_PKG && clsName == XHS_INDEX_ACTIVITY) {
                             attachXhsFix(act)
                         } else if (pkg == BILI_PKG && clsName == BILI_STORY_ACTIVITY) {
                             attachBiliStoryFix(act)
+                        } else if (pkg == BILI_PKG && clsName == BILI_MAIN_ACTIVITY && isDualUser) {
+                            attachBiliDualSingleRowTopGlass(act)
                         }
                     }
                     res
                 }
 
-            logInfo("Loaded v1.0.7 for $pkg (userId=$userId)")
+            logInfo("Loaded v1.0.8 for $pkg (userId=$userId)")
         } catch (t: Throwable) {
             logInfo("Failed to hook $pkg: ${t.message}")
         }
     }
 
     // -------------------------------------------------------------------------
-    // Fix A: Clamp GlassHostLayout reference width to actual DecorView width on fold/unfold
+    // Fix A: Clamp GlassHostLayout reference width (fixes Bili fold resize & Amap stretch)
     // -------------------------------------------------------------------------
-    private fun hookGlassHostRefWidth(host: View) {
+    private fun hookGlassHostRefWidth(host: View, pkg: String) {
         if (!glassRefWidthHooked.compareAndSet(false, true)) return
         try {
             val m = host.javaClass.getDeclaredMethod("getBottomBarReferenceWidth\$app")
@@ -122,24 +192,49 @@ class LiquidTabFixHook : XposedModule() {
                 .intercept { chain ->
                     val orig = (chain.proceed() as? Int) ?: 0
                     val target = chain.thisObject as? View
-                    val rootW = target?.rootView?.width ?: 0
-                    if (rootW > 0 && (orig <= 0 || orig > rootW)) {
-                        rootW
+                    val root = target?.rootView
+                    val rootW = root?.width ?: 0
+                    var limitW = rootW
+                    if (pkg == AMAP_PKG && root != null) {
+                        val tabW = findAmapNativeTabWidth(root)
+                        if (tabW > 300) {
+                            limitW = if (limitW > 0) minOf(limitW, tabW) else tabW
+                        }
+                    }
+                    if (limitW > 0 && (orig <= 0 || orig > limitW)) {
+                        limitW
                     } else {
                         orig
                     }
                 }
-            logInfo("Hooked GlassHostLayout.getBottomBarReferenceWidth\$app")
+            logInfo("Hooked GlassHostLayout.getBottomBarReferenceWidth\$app for $pkg")
         } catch (t: Throwable) {
             glassRefWidthHooked.set(false)
             logInfo("Failed to hook getBottomBarReferenceWidth\$app: ${t.message}")
         }
     }
 
-    private fun attachFoldResizeWatcher(activity: Activity) {
+    private fun findAmapNativeTabWidth(root: View): Int {
+        val tabBar = findFirstByClassName(root, AMAP_TAB_BAR_CLASS) ?: return 0
+        if (tabBar.width <= 0) return 0
+        // If LiteTabBar is full screen on unfolded (2248px), check its inner container child width (e.g. 978px)
+        if (tabBar is ViewGroup && tabBar.childCount > 0) {
+            var bestChildW = 0
+            for (i in 0 until tabBar.childCount) {
+                val c = tabBar.getChildAt(i)
+                if (c != null && c.width in 400..1200 && c.width > bestChildW) {
+                    bestChildW = c.width
+                }
+            }
+            if (bestChildW > 0) return bestChildW
+        }
+        return tabBar.width
+    }
+
+    private fun attachFoldResizeWatcher(activity: Activity, pkg: String) {
         val decor = activity.window?.decorView ?: return
         if (!attachedFoldResize.add(activity)) {
-            decor.post { refreshBottomGlassWidth(decor) }
+            decor.post { refreshBottomGlassWidth(decor, pkg) }
             return
         }
 
@@ -148,28 +243,80 @@ class LiquidTabFixHook : XposedModule() {
             val newW = right - left
             if (newW > 0 && newW != lastDecorW) {
                 lastDecorW = newW
-                logInfo("Decor width changed -> $newW, refreshing bottom GlassHostLayout")
-                v.post { refreshBottomGlassWidth(v) }
-                v.postDelayed({ refreshBottomGlassWidth(v) }, 220L)
-                v.postDelayed({ refreshBottomGlassWidth(v) }, 600L)
+                v.post { refreshBottomGlassWidth(v, pkg) }
+                v.postDelayed({ refreshBottomGlassWidth(v, pkg) }, 220L)
+                v.postDelayed({ refreshBottomGlassWidth(v, pkg) }, 600L)
             }
         }
-        decor.post { refreshBottomGlassWidth(decor) }
+
+        // For Amap, also guard against the delayed post-install stretch (~350ms after launch)
+        if (pkg == AMAP_PKG) {
+            var lastAmapCheckMs = 0L
+            decor.viewTreeObserver.addOnGlobalLayoutListener {
+                val now = SystemClock.uptimeMillis()
+                if (now - lastAmapCheckMs >= 160L) {
+                    lastAmapCheckMs = now
+                    try {
+                        clampAmapGlassIfStretched(decor)
+                    } catch (_: Throwable) {
+                    }
+                }
+            }
+            decor.postDelayed({ clampAmapGlassIfStretched(decor) }, 450L)
+            decor.postDelayed({ clampAmapGlassIfStretched(decor) }, 1100L)
+        } else {
+            decor.post { refreshBottomGlassWidth(decor, pkg) }
+        }
     }
 
-    private fun refreshBottomGlassWidth(decor: View) {
+    private fun clampAmapGlassIfStretched(decor: View) {
         val decorW = decor.width
         val decorH = decor.height
         if (decorW <= 0 || decorH <= 0) return
 
         val density = decor.resources.displayMetrics.density
         val sidePad = (14f * density).toInt()
-        val maxAllowedW = (decorW - sidePad * 2).coerceAtLeast(240)
+        val nativeTabW = findAmapNativeTabWidth(decor)
+        val maxAllowedW = if (nativeTabW > 300) {
+            minOf(nativeTabW, (decorW - sidePad * 2).coerceAtLeast(240))
+        } else {
+            (decorW - sidePad * 2).coerceAtLeast(240)
+        }
+
+        visitAllByClassName(decor, GLASS_HOST_CLASS) { host ->
+            if (host.top < decorH / 2 && host.bottom < decorH / 2) return@visitAllByClassName
+            val lp = host.layoutParams ?: return@visitAllByClassName
+            if (lp.width > maxAllowedW + 24 || host.width > maxAllowedW + 24 || host.left < 0 || host.right > decorW) {
+                lp.width = maxAllowedW
+                if (lp is FrameLayout.LayoutParams) {
+                    lp.gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+                    lp.leftMargin = 0
+                    lp.rightMargin = 0
+                }
+                host.layoutParams = lp
+                if (host.translationX != 0f) host.translationX = 0f
+                host.requestLayout()
+            }
+        }
+    }
+
+    private fun refreshBottomGlassWidth(decor: View, pkg: String) {
+        val decorW = decor.width
+        val decorH = decor.height
+        if (decorW <= 0 || decorH <= 0) return
+
+        val density = decor.resources.displayMetrics.density
+        val sidePad = (14f * density).toInt()
+        val amapCap = if (pkg == AMAP_PKG) findAmapNativeTabWidth(decor) else 0
+        val maxAllowedW = if (amapCap > 300) {
+            minOf(amapCap, (decorW - sidePad * 2).coerceAtLeast(240))
+        } else {
+            (decorW - sidePad * 2).coerceAtLeast(240)
+        }
 
         visitAllByClassName(decor, GLASS_HOST_CLASS) { host ->
             if (host.top < decorH / 2 && host.bottom < decorH / 2) return@visitAllByClassName
 
-            // First reset overflowing LayoutParams BEFORE asking LiquidTab to recalculate
             val lp = host.layoutParams
             if (lp != null && (lp.width > maxAllowedW || host.width > maxAllowedW || host.left < 0 || host.right > decorW)) {
                 lp.width = maxAllowedW
@@ -185,7 +332,6 @@ class LiquidTabFixHook : XposedModule() {
                 if (host.translationX != 0f) host.translationX = 0f
             }
 
-            // Now let LiquidTab recompute its internal tab spacing & backdrop for the new width
             try {
                 val m = host.javaClass.getDeclaredMethod("updateHostLayoutForConfig")
                 m.isAccessible = true
@@ -193,7 +339,6 @@ class LiquidTabFixHook : XposedModule() {
             } catch (_: Throwable) {
             }
 
-            // Post-check clamp in case updateHostLayoutForConfig still exceeded decorW
             val lpAfter = host.layoutParams
             if (lpAfter != null && lpAfter.width > maxAllowedW) {
                 lpAfter.width = maxAllowedW
@@ -204,7 +349,205 @@ class LiquidTabFixHook : XposedModule() {
     }
 
     // -------------------------------------------------------------------------
-    // Fix B: Primary Bilibili (User 0) — disable LiquidTab top-bar overlay & Session
+    // Fix B: Dual-App Bilibili (User 999) — Folded: native LiquidTab top glass;
+    // Unfolded: hide stale crashing Overlay + apply crisp AGSL liquid-glass
+    // foreground rim to the unfolded single-row top bar (`top_bar_fixed` / `app_bar`)
+    // -------------------------------------------------------------------------
+    private fun shieldDualOverlayTouch(overlay: View) {
+        if (!biliOverlayTouchShielded.compareAndSet(false, true)) return
+        try {
+            val m = ViewGroup::class.java.getDeclaredMethod("dispatchTouchEvent", MotionEvent::class.java)
+            hook(m)
+                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                .intercept { chain ->
+                    val target = chain.thisObject
+                    if (target != null && target.javaClass.name == BILI_TOP_OVERLAY_CLASS) {
+                        try {
+                            chain.proceed()
+                        } catch (e: IllegalStateException) {
+                            logInfo("Caught stale Compose tap crash on User 999 top overlay: ${e.message}")
+                            false
+                        }
+                    } else {
+                        chain.proceed()
+                    }
+                }
+            logInfo("Installed User 999 top-overlay crash shield")
+        } catch (t: Throwable) {
+            biliOverlayTouchShielded.set(false)
+            logInfo("Failed to install touch shield: ${t.message}")
+        }
+    }
+
+    private fun attachBiliDualSingleRowTopGlass(activity: Activity) {
+        val decor = activity.window?.decorView ?: return
+        if (!attachedDualTopAdapter.add(activity)) {
+            decor.post { syncDualBiliTopBarMode(activity, decor) }
+            return
+        }
+
+        var lastCheckMs = 0L
+        decor.viewTreeObserver.addOnGlobalLayoutListener {
+            val now = SystemClock.uptimeMillis()
+            if (now - lastCheckMs >= 140L) {
+                lastCheckMs = now
+                try {
+                    syncDualBiliTopBarMode(activity, decor)
+                } catch (_: Throwable) {
+                }
+            }
+        }
+        decor.addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
+            v.post { syncDualBiliTopBarMode(activity, v) }
+            v.postDelayed({ syncDualBiliTopBarMode(activity, v) }, 220L)
+        }
+        decor.post { syncDualBiliTopBarMode(activity, decor) }
+        decor.postDelayed({ syncDualBiliTopBarMode(activity, decor) }, 450L)
+    }
+
+    private fun syncDualBiliTopBarMode(activity: Activity, decor: View) {
+        val decorW = decor.width
+        if (decorW <= 0) return
+
+        val res = activity.resources
+        val density = res.displayMetrics.density
+        val isUnfoldedLarge = decorW >= 1600
+        val isDark = (res.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+
+        val topFixedId = res.getIdentifier("top_bar_fixed", "id", BILI_PKG)
+        val appBarId = res.getIdentifier("app_bar", "id", BILI_PKG)
+        val targetId = if (topFixedId != 0) topFixedId else appBarId
+
+        if (isUnfoldedLarge) {
+            // 1. Hide LiquidTab's stale phone-mode Overlay on unfolded screen (prevents Compose detach crash)
+            visitAllByClassName(decor, BILI_TOP_OVERLAY_CLASS) { overlay ->
+                if (overlay.visibility != View.GONE) {
+                    overlay.setTag(TAG_HIDDEN_BY_FIX, true)
+                    overlay.visibility = View.GONE
+                    overlay.alpha = 0f
+                }
+            }
+            // 2. Apply non-intercepting AGSL Liquid Glass foreground rim to the single-row top bar
+            if (targetId != 0) {
+                updateAllById(decor, targetId) { bar ->
+                    if (!bar.isShown || bar.width <= 0 || bar.height <= 0) return@updateAllById
+                    val existing = bar.foreground as? SingleRowGlassForegroundDrawable
+                    if (existing != null) {
+                        existing.updateTheme(isDark)
+                    } else {
+                        bar.foreground = SingleRowGlassForegroundDrawable(
+                            cornerRadiusPx = 22f * density,
+                            insetHPx = 10f * density,
+                            insetVPx = 4f * density,
+                            isDark = isDark
+                        )
+                        bar.setTag(TAG_SINGLE_ROW_GLASS, true)
+                    }
+                }
+            }
+        } else {
+            // Folded outer screen: remove single-row foreground & restore LiquidTab's native phone top glass
+            if (targetId != 0) {
+                updateAllById(decor, targetId) { bar ->
+                    if (bar.getTag(TAG_SINGLE_ROW_GLASS) == true) {
+                        bar.setTag(TAG_SINGLE_ROW_GLASS, null)
+                        bar.foreground = null
+                    }
+                }
+            }
+            visitAllByClassName(decor, BILI_TOP_OVERLAY_CLASS) { overlay ->
+                if (overlay.getTag(TAG_HIDDEN_BY_FIX) == true) {
+                    overlay.setTag(TAG_HIDDEN_BY_FIX, null)
+                    overlay.visibility = View.VISIBLE
+                    overlay.alpha = 1f
+                }
+            }
+        }
+    }
+
+    private class SingleRowGlassForegroundDrawable(
+        private val cornerRadiusPx: Float,
+        private val insetHPx: Float,
+        private val insetVPx: Float,
+        private var isDark: Boolean
+    ) : Drawable() {
+
+        private val shaderPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val rimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 3.0f
+        }
+        private val rect = RectF()
+        private var runtimeShader: RuntimeShader? = if (Build.VERSION.SDK_INT >= 33) {
+            try {
+                RuntimeShader(SINGLE_ROW_GLASS_AGSL)
+            } catch (_: Throwable) {
+                null
+            }
+        } else {
+            null
+        }
+
+        fun updateTheme(dark: Boolean) {
+            if (isDark != dark) {
+                isDark = dark
+                invalidateSelf()
+            }
+        }
+
+        override fun draw(canvas: Canvas) {
+            val b = bounds
+            if (b.width() <= 0 || b.height() <= 0) return
+
+            rect.set(
+                b.left + insetHPx,
+                b.top + insetVPx,
+                b.right - insetHPx,
+                b.bottom - insetVPx
+            )
+            val w = rect.width()
+            val h = rect.height()
+            if (w <= 4f || h <= 4f) return
+
+            val sh = runtimeShader
+            if (sh != null && Build.VERSION.SDK_INT >= 33) {
+                sh.setFloatUniform("uSize", w, h)
+                sh.setFloatUniform("uRadius", cornerRadiusPx)
+                sh.setFloatUniform("uDark", if (isDark) 1f else 0f)
+                shaderPaint.shader = sh
+                canvas.save()
+                canvas.translate(rect.left, rect.top)
+                canvas.drawRect(0f, 0f, w, h, shaderPaint)
+                canvas.restore()
+            } else {
+                rimPaint.shader = LinearGradient(
+                    rect.left, rect.top, rect.right, rect.bottom,
+                    intArrayOf(0xCCB8F0FF.toInt(), 0x44FFFFFF, 0xBBFFD6F2.toInt()),
+                    floatArrayOf(0f, 0.5f, 1f),
+                    Shader.TileMode.CLAMP
+                )
+                canvas.drawRoundRect(rect, cornerRadiusPx, cornerRadiusPx, rimPaint)
+            }
+        }
+
+        override fun setAlpha(alpha: Int) {
+            shaderPaint.alpha = alpha
+            rimPaint.alpha = alpha
+            invalidateSelf()
+        }
+
+        override fun setColorFilter(colorFilter: ColorFilter?) {
+            shaderPaint.colorFilter = colorFilter
+            rimPaint.colorFilter = colorFilter
+            invalidateSelf()
+        }
+
+        @Deprecated("Deprecated in Java")
+        override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
+    }
+
+    // -------------------------------------------------------------------------
+    // Fix C: Primary Bilibili (User 0) — disable LiquidTab top-bar overlay & Session
     // -------------------------------------------------------------------------
     private fun disableBiliTopOverlayAndSession(overlay: View) {
         if (overlay.visibility != View.GONE) overlay.visibility = View.GONE
@@ -234,7 +577,7 @@ class LiquidTabFixHook : XposedModule() {
     }
 
     // -------------------------------------------------------------------------
-    // Fix C: Xiaohongshu top-right native search pill
+    // Fix D: Xiaohongshu top-right native search pill
     // -------------------------------------------------------------------------
     private fun attachXhsFix(activity: Activity) {
         val decor = activity.window?.decorView ?: return
@@ -302,7 +645,7 @@ class LiquidTabFixHook : XposedModule() {
     }
 
     // -------------------------------------------------------------------------
-    // Fix D: Bilibili portrait StoryVideoActivity danmaku bar during comments
+    // Fix E: Bilibili portrait StoryVideoActivity danmaku bar during comments
     // -------------------------------------------------------------------------
     private fun attachBiliStoryFix(activity: Activity) {
         val decor = activity.window?.decorView ?: return
