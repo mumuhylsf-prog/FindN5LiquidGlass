@@ -1,6 +1,19 @@
 package com.findn5.liquidtabfix
 
 import android.app.Activity
+import android.content.res.Configuration
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.ColorFilter
+import android.graphics.LinearGradient
+import android.graphics.Paint
+import android.graphics.PixelFormat
+import android.graphics.RectF
+import android.graphics.RuntimeShader
+import android.graphics.Shader
+import android.graphics.drawable.Drawable
+import android.os.Build
+import android.os.Process
 import android.os.SystemClock
 import android.util.Log
 import android.view.View
@@ -24,18 +37,75 @@ class LiquidTabFixHook : XposedModule() {
         private const val XHS_HOME_TAB_CLASS = "com.xingin.xhs.homepage.tabbar.view.HomeTabLayout"
 
         private const val BILI_PKG = "tv.danmaku.bili"
+        private const val BILI_MAIN_ACTIVITY = "tv.danmaku.bili.MainActivityV2"
         private const val BILI_STORY_ACTIVITY = "com.bilibili.video.story.StoryVideoActivity"
 
-        // Unique tag key for tracking views we hid so we can cleanly restore them
         private const val TAG_HIDDEN_BY_FIX = 0x5F17A801
+        private const val TAG_TOP_GLASS_APPLIED = 0x5F17A802
+
+        private const val LIQUID_GLASS_TOP_AGSL = """
+            uniform float2 uSize;
+            uniform float uRadius;
+            uniform float uDark;
+
+            float sdRoundedBox(float2 p, float2 b, float r) {
+                float2 q = abs(p) - b + float2(r);
+                return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
+            }
+
+            half4 main(float2 fragCoord) {
+                float2 halfSize = max(uSize * 0.5, float2(1.0));
+                float r = min(uRadius, min(halfSize.x, halfSize.y));
+                float2 p = fragCoord - halfSize;
+                float d = sdRoundedBox(p, halfSize - float2(1.0), r);
+                if (d > 1.0) return half4(0.0);
+
+                float edge = max(-d, 0.0);
+                float aa = smoothstep(1.0, -0.5, d);
+
+                // Outward approximate normal for directional glass rim lighting
+                float2 n = normalize(p / max(halfSize, float2(1.0)) + float2(0.0001));
+                float2 lightDir = normalize(float2(-0.55, -0.83));
+                float spec1 = max(dot(n, lightDir), 0.0);
+                float spec2 = max(dot(n, -lightDir), 0.0);
+
+                // Convex glass bevel rim + subtle prismatic chromatic sheen
+                float outerRim = smoothstep(3.5, 0.0, edge);
+                float innerBevel = smoothstep(22.0, 2.0, edge) * smoothstep(0.0, 4.0, edge);
+
+                // Base translucent glass tint (light vs dark mode)
+                half3 lightBase = half3(0.96, 0.97, 1.00);
+                half3 darkBase  = half3(0.11, 0.13, 0.17);
+                half3 baseRgb = mix(lightBase, darkBase, half(uDark));
+                float baseAlpha = mix(0.62, 0.68, uDark);
+
+                // Top-to-bottom subtle gloss reflection
+                float vGrad = clamp(1.0 - fragCoord.y / max(uSize.y, 1.0), 0.0, 1.0);
+                float topSheen = pow(vGrad, 2.2) * mix(0.24, 0.14, uDark);
+
+                // Prismatic edge dispersion (cool cyan top-left, soft rose bottom-right)
+                half3 prism = mix(half3(0.76, 0.94, 1.00), half3(1.00, 0.84, 0.96), half(spec2));
+                float rimIntensity = outerRim * (0.38 + 0.62 * pow(spec1, 1.8) + 0.35 * pow(spec2, 2.2));
+                float bevelGlow = innerBevel * mix(0.16, 0.12, uDark);
+
+                half3 rgb = baseRgb + half3(topSheen) + prism * half(rimIntensity * mix(0.55, 0.45, uDark) + bevelGlow);
+                rgb = clamp(rgb, half3(0.0), half3(1.0));
+                float alpha = clamp((baseAlpha + rimIntensity * 0.34 + bevelGlow * 0.25) * aa, 0.0, 0.96);
+                return half4(rgb * half(alpha), half(alpha));
+            }
+        """
     }
 
     private val attachedActivities = Collections.newSetFromMap(WeakHashMap<Activity, Boolean>())
+    private val attachedDualTopGlass = Collections.newSetFromMap(WeakHashMap<Activity, Boolean>())
 
     override fun onPackageReady(param: XposedModuleInterface.PackageReadyParam) {
         val pkg = param.packageName
         if (pkg != XHS_PKG && pkg != BILI_PKG) return
         if (!param.isFirstPackage) return
+
+        val userId = Process.myUid() / 100000
+        val isDualApp = (userId == 999)
 
         try {
             val onResume = Activity::class.java.getDeclaredMethod("onResume")
@@ -50,11 +120,13 @@ class LiquidTabFixHook : XposedModule() {
                             attachXhsFix(act)
                         } else if (pkg == BILI_PKG && clsName == BILI_STORY_ACTIVITY) {
                             attachBiliStoryFix(act)
+                        } else if (pkg == BILI_PKG && clsName == BILI_MAIN_ACTIVITY && isDualApp) {
+                            attachBiliDualTopGlass(act)
                         }
                     }
                     res
                 }
-            Log.i(TAG, "Hooked Activity.onResume for $pkg")
+            Log.i(TAG, "Hooked Activity.onResume for $pkg (userId=$userId, isDualApp=$isDualApp)")
         } catch (t: Throwable) {
             Log.e(TAG, "Failed to hook Activity.onResume for $pkg: ${t.message}")
         }
@@ -112,23 +184,16 @@ class LiquidTabFixHook : XposedModule() {
             if (child === homeTab) continue
             val cname = child.javaClass.name
             if (cname.contains("Guideline") || cname.contains("Space") || cname.contains("Stub")) continue
-
-            val isTargetType = (child is TextView || child is ImageView)
-            if (!isTargetType) continue
+            if (child !is TextView && child !is ImageView) continue
 
             val h = child.height
             val w = child.width
             if (w <= 0 || h !in 20..220) continue
             if (child.top > 360) continue
 
-            // Native search pill / icon sits to the right of HomeTabLayout in the top bar
             if (child.left >= rightThreshold) {
-                if (child.visibility != View.GONE) {
-                    child.visibility = View.GONE
-                }
-                if (child.alpha != 0f) {
-                    child.alpha = 0f
-                }
+                if (child.visibility != View.GONE) child.visibility = View.GONE
+                if (child.alpha != 0f) child.alpha = 0f
                 if (child.isClickable) child.isClickable = false
                 if (child.isFocusable) child.isFocusable = false
             }
@@ -152,12 +217,12 @@ class LiquidTabFixHook : XposedModule() {
             return
         }
 
-        val screenHeight = res.displayMetrics.heightPixels
         val loc = IntArray(2)
         var lastCheckMs = 0L
 
         fun syncDanmakuVisibility() {
-            val commentOpen = isAnyIdShownOnScreen(decor, commentContainerId, screenHeight, loc)
+            val decorH = decor.height.takeIf { it > 0 } ?: res.displayMetrics.heightPixels
+            val commentOpen = isCommentSheetActuallyOpen(decor, commentContainerId, decorH, loc)
             updateAllById(decor, danmakuLayerId) { v ->
                 if (commentOpen) {
                     if (v.visibility == View.VISIBLE || v.alpha > 0f) {
@@ -178,7 +243,7 @@ class LiquidTabFixHook : XposedModule() {
         decor.viewTreeObserver.addOnPreDrawListener(object : ViewTreeObserver.OnPreDrawListener {
             override fun onPreDraw(): Boolean {
                 val now = SystemClock.uptimeMillis()
-                if (now - lastCheckMs >= 50L) {
+                if (now - lastCheckMs >= 60L) {
                     lastCheckMs = now
                     try {
                         syncDanmakuVisibility()
@@ -196,7 +261,181 @@ class LiquidTabFixHook : XposedModule() {
             }
         }
 
-        Log.i(TAG, "Attached Bilibili StoryVideoActivity comment-danmaku fix (commentId=$commentContainerId, danmakuId=$danmakuLayerId)")
+        Log.i(TAG, "Attached Bilibili StoryVideoActivity comment-danmaku fix")
+    }
+
+    // -------------------------------------------------------------------------
+    // Fix 3: Dual-App Bilibili (User 999 ONLY) — Top Bar Liquid Glass
+    // -------------------------------------------------------------------------
+    private fun attachBiliDualTopGlass(activity: Activity) {
+        val decor = activity.window?.decorView ?: return
+        if (!attachedDualTopGlass.add(activity)) {
+            decor.post { applyBiliDualTopGlass(activity, decor) }
+            return
+        }
+
+        var lastCheckMs = 0L
+        decor.viewTreeObserver.addOnGlobalLayoutListener {
+            val now = SystemClock.uptimeMillis()
+            if (now - lastCheckMs >= 180L) {
+                lastCheckMs = now
+                try {
+                    applyBiliDualTopGlass(activity, decor)
+                } catch (_: Throwable) {
+                }
+            }
+        }
+
+        decor.post { applyBiliDualTopGlass(activity, decor) }
+        decor.postDelayed({ applyBiliDualTopGlass(activity, decor) }, 500L)
+        Log.i(TAG, "Attached User 999 Bilibili top liquid glass")
+    }
+
+    private fun applyBiliDualTopGlass(activity: Activity, decor: View) {
+        val res = activity.resources
+        val density = res.displayMetrics.density
+        val isDark = (res.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+
+        val topBarCandidateNames = listOf(
+            "app_bar",
+            "main_top_layout",
+            "nav_top_bar",
+            "top_bar_fixed",
+            "tabs_layout"
+        )
+
+        var styledHeader = false
+        for (name in topBarCandidateNames) {
+            val id = res.getIdentifier(name, "id", BILI_PKG)
+            if (id == 0) continue
+            updateAllById(decor, id) { v ->
+                if (!v.isShown || v.width <= 0 || v.height <= 0 || v.height > (220f * density).toInt()) return@updateAllById
+                if (!styledHeader) {
+                    // Style the primary top bar container with AGSL Liquid Glass
+                    val existing = v.background as? LiquidGlassBarDrawable
+                    if (existing != null) {
+                        existing.updateTheme(isDark)
+                    } else {
+                        v.background = LiquidGlassBarDrawable(
+                            cornerRadiusPx = 22f * density,
+                            insetHPx = 8f * density,
+                            insetVPx = 2f * density,
+                            isDark = isDark
+                        )
+                        v.elevation = 6f * density
+                        v.setTag(TAG_TOP_GLASS_APPLIED, true)
+                    }
+                    styledHeader = true
+                } else if (v.getTag(TAG_TOP_GLASS_APPLIED) != true) {
+                    // Clear opaque backgrounds on nested child bars so parent liquid glass shows through
+                    v.setBackgroundColor(Color.TRANSPARENT)
+                }
+            }
+        }
+
+        // Also style the top search pill (`expand_search`) as a crystal glass capsule
+        val searchId = res.getIdentifier("expand_search", "id", BILI_PKG)
+        if (searchId != 0) {
+            updateAllById(decor, searchId) { sv ->
+                if (!sv.isShown || sv.width <= 0 || sv.height <= 0) return@updateAllById
+                val existing = sv.background as? LiquidGlassBarDrawable
+                if (existing != null) {
+                    existing.updateTheme(isDark)
+                } else {
+                    sv.background = LiquidGlassBarDrawable(
+                        cornerRadiusPx = (sv.height * 0.5f).coerceAtLeast(18f * density),
+                        insetHPx = 0f,
+                        insetVPx = 0f,
+                        isDark = isDark
+                    )
+                }
+            }
+        }
+    }
+
+    private class LiquidGlassBarDrawable(
+        private val cornerRadiusPx: Float,
+        private val insetHPx: Float,
+        private val insetVPx: Float,
+        private var isDark: Boolean
+    ) : Drawable() {
+
+        private val shaderPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val fallbackPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val rimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 2.4f
+        }
+        private val rect = RectF()
+        private var runtimeShader: RuntimeShader? = if (Build.VERSION.SDK_INT >= 33) {
+            try {
+                RuntimeShader(LIQUID_GLASS_TOP_AGSL)
+            } catch (_: Throwable) {
+                null
+            }
+        } else {
+            null
+        }
+
+        fun updateTheme(dark: Boolean) {
+            if (isDark != dark) {
+                isDark = dark
+                invalidateSelf()
+            }
+        }
+
+        override fun draw(canvas: Canvas) {
+            val b = bounds
+            if (b.width() <= 0 || b.height() <= 0) return
+
+            rect.set(
+                b.left + insetHPx,
+                b.top + insetVPx,
+                b.right - insetHPx,
+                b.bottom - insetVPx
+            )
+            val w = rect.width()
+            val h = rect.height()
+            if (w <= 2f || h <= 2f) return
+
+            val sh = runtimeShader
+            if (sh != null && Build.VERSION.SDK_INT >= 33) {
+                sh.setFloatUniform("uSize", w, h)
+                sh.setFloatUniform("uRadius", cornerRadiusPx)
+                sh.setFloatUniform("uDark", if (isDark) 1f else 0f)
+                shaderPaint.shader = sh
+                canvas.save()
+                canvas.translate(rect.left, rect.top)
+                canvas.drawRect(0f, 0f, w, h, shaderPaint)
+                canvas.restore()
+            } else {
+                fallbackPaint.color = if (isDark) 0xA81D212B.toInt() else 0xA8F6F8FF.toInt()
+                canvas.drawRoundRect(rect, cornerRadiusPx, cornerRadiusPx, fallbackPaint)
+                rimPaint.shader = LinearGradient(
+                    rect.left, rect.top, rect.right, rect.bottom,
+                    if (isDark) intArrayOf(0x99C4F0FF.toInt(), 0x33FFFFFF, 0x77FFD8F4.toInt())
+                    else intArrayOf(0xE6FFFFFF.toInt(), 0x55B8ECFF, 0xCCFFE4F7.toInt()),
+                    floatArrayOf(0f, 0.5f, 1f),
+                    Shader.TileMode.CLAMP
+                )
+                canvas.drawRoundRect(rect, cornerRadiusPx, cornerRadiusPx, rimPaint)
+            }
+        }
+
+        override fun setAlpha(alpha: Int) {
+            shaderPaint.alpha = alpha
+            fallbackPaint.alpha = alpha
+            invalidateSelf()
+        }
+
+        override fun setColorFilter(colorFilter: ColorFilter?) {
+            shaderPaint.colorFilter = colorFilter
+            fallbackPaint.colorFilter = colorFilter
+            invalidateSelf()
+        }
+
+        @Deprecated("Deprecated in Java")
+        override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
     }
 
     private fun findFirstByClassName(root: View, className: String): View? {
@@ -210,18 +449,28 @@ class LiquidTabFixHook : XposedModule() {
         return null
     }
 
-    private fun isAnyIdShownOnScreen(root: View, targetId: Int, screenHeight: Int, loc: IntArray): Boolean {
-        if (root.id == targetId) {
-            if (root.isShown && root.width > 0 && root.height > 200) {
-                root.getLocationOnScreen(loc)
-                if (loc[1] < screenHeight - 100 && loc[1] + root.height > 200) {
-                    return true
+    private fun isCommentSheetActuallyOpen(root: View, targetId: Int, decorH: Int, loc: IntArray): Boolean {
+        if (root.id == targetId && root is ViewGroup) {
+            if (root.isShown && root.width > 0 && root.height > 200 && root.childCount > 0) {
+                var hasVisibleChild = false
+                for (i in 0 until root.childCount) {
+                    val c = root.getChildAt(i)
+                    if (c != null && c.isShown && c.height > 150 && c.alpha > 0.05f) {
+                        hasVisibleChild = true
+                        break
+                    }
+                }
+                if (hasVisibleChild) {
+                    root.getLocationOnScreen(loc)
+                    if (loc[1] < decorH - 120 && loc[1] + root.height > 200) {
+                        return true
+                    }
                 }
             }
         }
         if (root is ViewGroup) {
             for (i in 0 until root.childCount) {
-                if (isAnyIdShownOnScreen(root.getChildAt(i), targetId, screenHeight, loc)) {
+                if (isCommentSheetActuallyOpen(root.getChildAt(i), targetId, decorH, loc)) {
                     return true
                 }
             }
