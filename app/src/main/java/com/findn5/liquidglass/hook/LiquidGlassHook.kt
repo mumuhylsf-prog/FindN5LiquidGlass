@@ -29,8 +29,7 @@ class LiquidGlassHook : IXposedHookLoadPackage {
 
         // Exact anchor strings verified from OPPO Find N5 SystemUI.apk (classes.dex)
         private const val MAIN_SIGNATURE = "half4 main(float2 position) {"
-        private const val INJECT_ANCHOR =
-            "outputCol = mix(outputCol, half4(inputColor.rgb, 1.0), inputColor.a);"
+        private const val RETURN_ANCHOR = "return outputCol"
 
         private const val AGSL_HEADER_AND_HELPERS = """
 uniform float4 u_lgParams;
@@ -89,23 +88,25 @@ float2 lgCalcNormal(float2 p, float2 b, float r) {
         half lgSat = mix(half(1.12), half(1.48), half(lgInvT));
         lgRef = mix(half3(lgBgLuma), lgRef, lgSat);
 
-        // Keep glass genuinely transparent! Only preserve colored active tiles, strip milky gray/white fill
-        half lgInMax = max(inputColor.r, max(inputColor.g, inputColor.b));
-        half lgInMin = min(inputColor.r, min(inputColor.g, inputColor.b));
-        half lgInChroma = lgInMax - lgInMin;
-        // Neutral white/gray OPPO fill gets cut to 0.16 so glass stays crystal-clear; colored active tiles keep 0.55
-        half lgFillKeep = mix(half(0.16), half(0.55), smoothstep(half(0.05), half(0.25), lgInChroma));
-        lgRef = mix(lgRef, inputColor.rgb, inputColor.a * lgFillKeep);
+        // Keep glass genuinely crystal-transparent!
+        // Because we run AFTER OPPO's doBlend/blendOptics/blendEdge, we bypass OPPO's milky whitewash & double-exposure.
+        // Only preserve vivid colored active tiles (e.g. blue/green/orange toggles) subtly; keep neutral cards pure glass.
+        half3 lgOrig = outputCol.rgb;
+        half lgOrigChroma = max(lgOrig.r, max(lgOrig.g, lgOrig.b)) - min(lgOrig.r, min(lgOrig.g, lgOrig.b));
+        half lgColorKeep = smoothstep(half(0.14), half(0.42), lgOrigChroma) * half(0.42);
+        lgRef = mix(lgRef, lgOrig, lgColorKeep);
 
         // Subtle 3D glass thickness dark refraction groove just inside the outer bright rim
         float lgGroove = smoothstep(lgBevel * 0.48, lgBevel * 0.14, lgEdge) * smoothstep(0.5, lgBevel * 0.14, lgEdge);
         lgRef *= (half(1.0) - half(lgGroove * 0.14 * min(u_lgParams.x + 0.25, 1.2)));
 
-        // Subtle tint from slider (very restrained on bright backgrounds)
+        // Controlled glass tint (never blows out to solid white)
         half lgFinalLuma = dot(lgRef, half3(0.2126, 0.7152, 0.0722));
-        half lgOverBright = smoothstep(half(0.68), half(0.96), lgFinalLuma);
-        half lgDarkFactor = clamp(half(1.0) - smoothstep(half(0.35), half(0.72), lgFinalLuma), half(0.0), half(1.0));
-        lgRef = mix(lgRef, half3(0.90, 0.95, 1.0), half(u_lgParams2.x) * lgDarkFactor * half(0.32));
+        half lgOverBright = smoothstep(half(0.60), half(0.92), lgFinalLuma);
+        // Gentle highlight roll-off so white text/icons on bright backgrounds stay readable
+        lgRef *= mix(half(1.0), half(0.86), lgOverBright);
+        half lgDarkFactor = clamp(half(1.0) - smoothstep(half(0.30), half(0.65), lgFinalLuma), half(0.0), half(1.0));
+        lgRef = mix(lgRef, half3(0.90, 0.95, 1.0), half(u_lgParams2.x) * lgDarkFactor * half(0.28));
 
         // Crisp double-sided glass rim specular + prismatic edge tint
         float lgRim = smoothstep(3.0, 0.0, lgEdge);
@@ -114,14 +115,14 @@ float2 lgCalcNormal(float2 p, float2 b, float r) {
         float lgNdl1 = max(dot(lgN, -lgL), 0.0);
         float lgNdl2 = max(dot(lgN,  lgL), 0.0);
 
-        float lgSpecRaw = (pow(lgNdl1, 2.4) * lgRim * 0.75 + pow(lgNdl1, 6.5) * lgFine * 0.65
-                         + pow(lgNdl2, 2.8) * lgRim * 0.36 + pow(lgNdl2, 5.5) * lgFine * 0.28)
+        float lgSpecRaw = (pow(lgNdl1, 2.4) * lgRim * 0.72 + pow(lgNdl1, 6.5) * lgFine * 0.62
+                         + pow(lgNdl2, 2.8) * lgRim * 0.34 + pow(lgNdl2, 5.5) * lgFine * 0.26)
                          * u_lgParams.w;
 
-        half lgSpecAmt = half(lgSpecRaw) * mix(half(1.0), half(0.32), lgOverBright);
+        half lgSpecAmt = half(lgSpecRaw) * mix(half(0.95), half(0.28), lgOverBright);
         half3 lgSpecCol = half3(1.0) + half3(0.14, 0.03, -0.14) * half(u_lgParams.z * (lgNdl1 - lgNdl2));
-        half3 lgOut = lgRef + (half3(1.0) - lgRef) * lgSpecCol * clamp(lgSpecAmt, half(0.0), half(0.85));
-        outputCol = half4(clamp(lgOut, half3(0.0), half3(1.0)), 1.0);
+        half3 lgOut = lgRef + (half3(1.0) - lgRef) * lgSpecCol * clamp(lgSpecAmt, half(0.0), half(0.80));
+        outputCol = half4(clamp(lgOut, half3(0.0), half3(1.0)), outputCol.a);
     }
 """
     }
@@ -245,27 +246,26 @@ float2 lgCalcNormal(float2 p, float2 b, float r) {
                     !original.contains("matrixScale") ||
                     !original.contains("matrixTrans") ||
                     !original.contains("rectData") ||
-                    !original.contains("inputColor") ||
                     !original.contains(MAIN_SIGNATURE) ||
-                    !original.contains(INJECT_ANCHOR) ||
+                    !original.contains(RETURN_ANCHOR) ||
                     original.contains("u_lgParams")
                 ) {
                     return
                 }
 
                 val mainIdx = original.indexOf(MAIN_SIGNATURE)
-                val anchorIdx = original.indexOf(INJECT_ANCHOR, startIndex = mainIdx)
-                if (mainIdx < 0 || anchorIdx < 0) return
+                val returnIdx = original.lastIndexOf(RETURN_ANCHOR)
+                if (mainIdx < 0 || returnIdx <= mainIdx) return
 
-                val insertAfterAnchor = anchorIdx + INJECT_ANCHOR.length
                 val patched = buildString(original.length + 2400) {
                     append(original, 0, mainIdx)
                     append(AGSL_HEADER_AND_HELPERS)
                     append('\n')
-                    append(original, mainIdx, insertAfterAnchor)
+                    append(original, mainIdx, returnIdx)
                     append('\n')
                     append(AGSL_REFRACT_BODY)
-                    append(original, insertAfterAnchor, original.length)
+                    append('\n')
+                    append(original, returnIdx, original.length)
                 }
 
                 // Pre-validate AGSL compilation (cached by hash) so no card ever fails to render
