@@ -51,7 +51,7 @@ float2 lgCalcNormal(float2 p, float2 b, float r) {
 """
 
         private const val AGSL_REFRACT_BODY = """
-    if (u_lgParams2.y > 0.5 && u_lgParams.x > 0.001 && min(rectData.halfSize.x, rectData.halfSize.y) < 420.0) {
+    if (u_lgParams2.y > 0.5 && u_lgParams.x > 0.001 && min(rectData.halfSize.x, rectData.halfSize.y) < 750.0) {
         float lgR = min(rectData.coner, min(rectData.halfSize.x, rectData.halfSize.y));
         float lgD = lgSdRoundBox(rectData.pos, rectData.halfSize, lgR);
         float lgEdge = max(-lgD, 0.0);
@@ -265,6 +265,27 @@ float2 lgCalcNormal(float2 p, float2 b, float r) {
                 } catch (t: Throwable) {
                     XposedBridge.log("$TAG Failed to hook $clsName.applyBlur: ${t.message}")
                 }
+            }
+        }
+
+        // 4. Scale or disable SurfaceControl.Transaction.setBackgroundBlurRadius (Find N5 large-screen QS/shade backdrop)
+        XposedHelpers.findClassIfExists("android.view.SurfaceControl\$Transaction", classLoader)?.let { clazz ->
+            try {
+                XposedBridge.hookAllMethods(clazz, "setBackgroundBlurRadius", object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        try {
+                            if (!curEnabled || curBlurScale >= 0.99f) return
+                            val r = param.args.getOrNull(1) as? Int ?: return
+                            if (r > 0) {
+                                param.args[1] = if (curBlurScale <= 0.01f) 0 else maxOf(1, (r * curBlurScale).toInt())
+                            }
+                        } catch (_: Throwable) {
+                        }
+                    }
+                })
+                XposedBridge.log("$TAG Hooked SurfaceControl.Transaction.setBackgroundBlurRadius safely")
+            } catch (t: Throwable) {
+                XposedBridge.log("$TAG Failed to hook SurfaceControl.Transaction.setBackgroundBlurRadius: ${t.message}")
             }
         }
     }
