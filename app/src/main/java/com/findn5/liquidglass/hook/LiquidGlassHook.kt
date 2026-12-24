@@ -91,11 +91,18 @@ float2 lgCalcNormal(float2 p, float2 b, float r) {
         half lgSat = mix(half(1.12), half(1.48), half(lgInvT));
         lgRef = mix(half3(lgBgLuma), lgRef, lgSat);
 
-        // Keep glass genuinely crystal-transparent; subtly preserve vivid colored active tiles
+        // Keep glass genuinely crystal-transparent; preserve:
+        // 1) vivid colored active tiles (e.g. blue/green/orange toggles)
+        // 2) bright white filled progress bars (volume / brightness vertical sliders!)
         half3 lgOrig = outputCol.rgb;
         half lgOrigChroma = max(lgOrig.r, max(lgOrig.g, lgOrig.b)) - min(lgOrig.r, min(lgOrig.g, lgOrig.b));
-        half lgColorKeep = smoothstep(half(0.14), half(0.42), lgOrigChroma) * half(0.42);
-        lgRef = mix(lgRef, lgOrig, lgColorKeep);
+        half lgColorKeep = smoothstep(half(0.14), half(0.42), lgOrigChroma) * half(0.45);
+        half lgOrigLuma = dot(lgOrig, half3(0.2126, 0.7152, 0.0722));
+        // Detect bright white slider fill (much brighter than background)
+        half lgWhiteFill = smoothstep(half(0.76), half(0.92), lgOrigLuma)
+                         * smoothstep(half(0.12), half(0.32), lgOrigLuma - lgBgLuma);
+        half lgKeep = max(lgColorKeep, lgWhiteFill * half(0.78));
+        lgRef = mix(lgRef, lgOrig, lgKeep);
 
         // Subtle 3D glass thickness dark refraction groove just inside the outer bright rim
         float lgGroove = smoothstep(lgBevel * 0.48, lgBevel * 0.14, lgEdge) * smoothstep(0.5, lgBevel * 0.14, lgEdge);
