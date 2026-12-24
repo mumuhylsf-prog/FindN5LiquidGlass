@@ -73,30 +73,37 @@ float2 lgCalcNormal(float2 p, float2 b, float r) {
             uniBDFBitmap.eval(lgMapB).b
         );
 
-        // Preserve OPPO native light/dark scrim so text contrast never washes out
+        // Preserve OPPO native light/dark scrim so icons/text contrast never washes out
         half lgBgLuma = dot(lgRef, half3(0.2126, 0.7152, 0.0722));
-        lgRef = mix(half3(lgBgLuma), lgRef, half(1.10));
-        lgRef = mix(lgRef, inputColor.rgb, inputColor.a * half(0.82));
+        lgRef = mix(half3(lgBgLuma), lgRef, half(1.08));
+        lgRef = mix(lgRef, inputColor.rgb, inputColor.a * half(0.85));
 
-        // Adaptive subtle tint: only add gentle sheen on dark backgrounds, avoid whiteout on bright backgrounds
+        // Prevent highlight blowout on bright wallpapers/tiles (e.g. flashlight / music card)
         half lgFinalLuma = dot(lgRef, half3(0.2126, 0.7152, 0.0722));
-        half lgBrightDamp = clamp(half(1.0) - max(lgFinalLuma - half(0.55), half(0.0)) * half(1.8), half(0.15), half(1.0));
-        half3 lgTintCol = mix(half3(0.92, 0.96, 1.0), half3(0.82, 0.85, 0.90), smoothstep(half(0.4), half(0.85), lgFinalLuma));
-        lgRef = mix(lgRef, lgTintCol, half(u_lgParams2.x) * lgBrightDamp * half(0.65));
+        // Gently compress highlights when background is already very bright
+        half lgOverBright = smoothstep(half(0.62), half(0.95), lgFinalLuma);
+        lgRef *= mix(half(1.0), half(0.88), lgOverBright);
 
-        float lgRim = smoothstep(4.5, 0.0, lgEdge);
-        float lgFine = smoothstep(1.8, 0.0, lgEdge);
-        float lgFresnel = pow(lgInvT, 3.2) * 0.20;
+        // Only apply subtle glass tint on darker surfaces; zero whitewash on bright surfaces
+        half lgDarkFactor = clamp(half(1.0) - smoothstep(half(0.32), half(0.68), lgFinalLuma), half(0.0), half(1.0));
+        lgRef = mix(lgRef, half3(0.92, 0.96, 1.0), half(u_lgParams2.x) * lgDarkFactor * half(0.45));
+
+        // Crisp, thin glass rim specular (avoid wide interior whitewash on small circular tiles)
+        float lgRim = smoothstep(2.6, 0.0, lgEdge);
+        float lgFine = smoothstep(1.3, 0.0, lgEdge);
         float2 lgL = normalize(float2(0.65, 0.76));
         float lgNdl1 = max(dot(lgN, -lgL), 0.0);
         float lgNdl2 = max(dot(lgN,  lgL), 0.0);
 
-        float lgSpec = (pow(lgNdl1, 2.2) * lgRim * 0.85 + pow(lgNdl1, 6.0) * lgFine * 0.65
-                      + pow(lgNdl2, 2.8) * lgRim * 0.38 + pow(lgNdl2, 5.0) * lgFine * 0.28
-                      + lgFresnel * (0.35 + 0.65 * lgNdl1)) * u_lgParams.w * float(lgBrightDamp);
+        float lgSpecRaw = (pow(lgNdl1, 2.8) * lgRim * 0.55 + pow(lgNdl1, 7.0) * lgFine * 0.45
+                         + pow(lgNdl2, 3.2) * lgRim * 0.25 + pow(lgNdl2, 6.0) * lgFine * 0.18)
+                         * u_lgParams.w;
 
-        half3 lgSpecCol = half3(1.0) + half3(0.08, 0.02, -0.08) * half(u_lgParams.z * (lgNdl1 - lgNdl2));
-        outputCol = half4(clamp(lgRef + lgSpecCol * half(lgSpec), half3(0.0), half3(1.0)), 1.0);
+        // Attenuate specular on bright tiles & use soft-shoulder blend so it never clips to solid white
+        half lgSpecAmt = half(lgSpecRaw) * mix(half(0.95), half(0.18), lgOverBright);
+        half3 lgSpecCol = half3(1.0) + half3(0.07, 0.02, -0.07) * half(u_lgParams.z * (lgNdl1 - lgNdl2));
+        half3 lgOut = lgRef + (half3(1.0) - lgRef) * lgSpecCol * clamp(lgSpecAmt, half(0.0), half(0.75));
+        outputCol = half4(clamp(lgOut, half3(0.0), half3(1.0)), 1.0);
     }
 """
     }
