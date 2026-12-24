@@ -1,0 +1,227 @@
+package com.findn5.liquidglass.hook
+
+import android.graphics.RuntimeShader
+import com.findn5.liquidglass.GlassConfig
+import de.robv.android.xposed.IXposedHookLoadPackage
+import de.robv.android.xposed.XC_MethodHook
+import de.robv.android.xposed.XSharedPreferences
+import de.robv.android.xposed.XposedBridge
+import de.robv.android.xposed.XposedHelpers
+import de.robv.android.xposed.callbacks.XC_LoadPackage
+
+class LiquidGlassHook : IXposedHookLoadPackage {
+
+    companion object {
+        private const val TAG = "[FindN5LiquidGlass]"
+        private const val MODULE_PKG = "com.findn5.liquidglass"
+        private const val SYSTEMUI_PKG = "com.android.systemui"
+
+        // Exact anchor strings verified from OPPO Find N5 SystemUI.apk (classes.dex)
+        private const val MAIN_SIGNATURE = "half4 main(float2 position) {"
+        private const val INJECT_ANCHOR =
+            "outputCol = mix(outputCol, half4(inputColor.rgb, 1.0), inputColor.a);"
+
+        private const val AGSL_HEADER_AND_HELPERS = """
+uniform float4 u_lgParams;
+uniform float4 u_lgParams2;
+
+float lgSdRoundBox(float2 p, float2 b, float r) {
+    float2 q = abs(p) - b + float2(r);
+    return min(max(q.x, q.y), 0.0) + length(max(q, float2(0.0))) - r;
+}
+
+float2 lgCalcNormal(float2 p, float2 b, float r) {
+    float2 e = float2(1.0, 0.0);
+    float dx = lgSdRoundBox(p + e.xy, b, r) - lgSdRoundBox(p - e.xy, b, r);
+    float dy = lgSdRoundBox(p + e.yx, b, r) - lgSdRoundBox(p - e.yx, b, r);
+    float2 g = float2(dx, dy);
+    float len = length(g);
+    return len > 0.0001 ? (g / len) : float2(0.0, -1.0);
+}
+"""
+
+        private const val AGSL_REFRACT_BODY = """
+    if (u_lgParams2.y > 0.5 && u_lgParams.x > 0.001) {
+        float lgR = min(rectData.coner, min(rectData.halfSize.x, rectData.halfSize.y));
+        float lgD = lgSdRoundBox(rectData.pos, rectData.halfSize, lgR);
+        float lgEdge = max(-lgD, 0.0);
+        float lgBevel = max(min(u_lgParams.y, min(rectData.halfSize.x, rectData.halfSize.y)), 1.0);
+        float lgT = clamp(lgEdge / lgBevel, 0.0, 1.0);
+        float lgInvT = 1.0 - lgT;
+        float lgSlope = pow(lgInvT, 1.65) * 2.4;
+        float2 lgN = lgCalcNormal(rectData.pos, rectData.halfSize, lgR);
+
+        float lgShiftMag = lgBevel * u_lgParams.x * 0.95;
+        float2 lgShiftCoords = -lgN * lgSlope * lgShiftMag;
+        float2 lgCenterNorm = rectData.pos / max(rectData.halfSize, float2(1.0));
+        lgShiftCoords += -lgCenterNorm * lgInvT * 3.5 * u_lgParams.x;
+
+        float2 lgShiftPos = float2(lgShiftCoords.x, -lgShiftCoords.y);
+        float lgDisp = u_lgParams.z * 0.45;
+
+        float2 lgPosR = position + lgShiftPos * (1.0 + lgDisp);
+        float2 lgPosG = position + lgShiftPos;
+        float2 lgPosB = position + lgShiftPos * (1.0 - lgDisp);
+
+        float2 lgMapR = (uMatrix * float3((lgPosR - matrixTrans) / matrixScale / matrixScale, 0.0)).xy;
+        float2 lgMapG = (uMatrix * float3((lgPosG - matrixTrans) / matrixScale / matrixScale, 0.0)).xy;
+        float2 lgMapB = (uMatrix * float3((lgPosB - matrixTrans) / matrixScale / matrixScale, 0.0)).xy;
+
+        half3 lgRef = half3(
+            uniBDFBitmap.eval(lgMapR).r,
+            uniBDFBitmap.eval(lgMapG).g,
+            uniBDFBitmap.eval(lgMapB).b
+        );
+
+        half lgLuma = dot(lgRef, half3(0.2126, 0.7152, 0.0722));
+        lgRef = mix(half3(lgLuma), lgRef, half(1.12));
+        half3 lgTintCol = mix(half3(0.95, 0.97, 1.0), half3(1.0), lgLuma);
+        lgRef = mix(lgRef, lgTintCol, half(u_lgParams2.x));
+        lgRef = mix(lgRef, inputColor.rgb, inputColor.a * half(0.45));
+
+        float lgRim = smoothstep(4.5, 0.0, lgEdge);
+        float lgFine = smoothstep(1.8, 0.0, lgEdge);
+        float lgFresnel = pow(lgInvT, 3.2) * 0.24;
+        float2 lgL = normalize(float2(0.65, 0.76));
+        float lgNdl1 = max(dot(lgN, -lgL), 0.0);
+        float lgNdl2 = max(dot(lgN,  lgL), 0.0);
+
+        float lgSpec = (pow(lgNdl1, 2.2) * lgRim * 0.90 + pow(lgNdl1, 6.0) * lgFine * 0.70
+                      + pow(lgNdl2, 2.8) * lgRim * 0.42 + pow(lgNdl2, 5.0) * lgFine * 0.30
+                      + lgFresnel * (0.35 + 0.65 * lgNdl1)) * u_lgParams.w;
+
+        half3 lgSpecCol = half3(1.0) + half3(0.08, 0.02, -0.08) * half(u_lgParams.z * (lgNdl1 - lgNdl2));
+        outputCol = half4(clamp(lgRef + lgSpecCol * half(lgSpec), half3(0.0), half3(1.0)), 1.0);
+    }
+"""
+    }
+
+    private var prefs: XSharedPreferences? = null
+    @Volatile
+    private var lastReloadMs: Long = 0L
+
+    private fun getPrefs(): XSharedPreferences {
+        val existing = prefs ?: XSharedPreferences(MODULE_PKG, GlassConfig.PREFS_NAME).also {
+            it.makeWorldReadable()
+            prefs = it
+        }
+        val now = System.currentTimeMillis()
+        if (now - lastReloadMs > 800L) {
+            lastReloadMs = now
+            if (existing.hasFileChanged()) {
+                existing.reload()
+            }
+        }
+        return existing
+    }
+
+    override fun handleLoadPackage(lpparam: XC_LoadPackage.LoadPackageParam) {
+        if (lpparam.packageName == MODULE_PKG) {
+            // Self-hook so MainActivity knows LSPosed module is active
+            XposedHelpers.findAndHookMethod(
+                "com.findn5.liquidglass.MainActivity",
+                lpparam.classLoader,
+                "isModuleActive",
+                object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        param.result = true
+                    }
+                }
+            )
+            return
+        }
+
+        if (lpparam.packageName != SYSTEMUI_PKG) return
+
+        hookShaderBuilder(lpparam.classLoader)
+        hookDrawableShaderUniforms(lpparam.classLoader)
+    }
+
+    private fun hookShaderBuilder(classLoader: ClassLoader) {
+        try {
+            val clazz = XposedHelpers.findClass(
+                "com.oplus.posteffect.agsl.BlurDrawableShaderBaseStringKt",
+                classLoader
+            )
+            XposedBridge.hookAllMethods(clazz, "buildShaderString", object : XC_MethodHook() {
+                override fun afterHookedMethod(param: MethodHookParam) {
+                    val sb = param.args.firstOrNull() as? StringBuilder ?: return
+                    val original = sb.toString()
+
+                    // Only patch shaders that contain OPPO's live background sampler & rectData
+                    if (!original.contains("uniBDFBitmap") ||
+                        !original.contains(MAIN_SIGNATURE) ||
+                        !original.contains(INJECT_ANCHOR) ||
+                        original.contains("u_lgParams")
+                    ) {
+                        return
+                    }
+
+                    val mainIdx = original.indexOf(MAIN_SIGNATURE)
+                    val anchorIdx = original.indexOf(INJECT_ANCHOR, startIndex = mainIdx)
+                    if (mainIdx < 0 || anchorIdx < 0) return
+
+                    val insertAfterAnchor = anchorIdx + INJECT_ANCHOR.length
+                    val patched = buildString(original.length + 2200) {
+                        append(original, 0, mainIdx)
+                        append(AGSL_HEADER_AND_HELPERS)
+                        append('\n')
+                        append(original, mainIdx, insertAfterAnchor)
+                        append('\n')
+                        append(AGSL_REFRACT_BODY)
+                        append(original, insertAfterAnchor, original.length)
+                    }
+
+                    sb.setLength(0)
+                    sb.append(patched)
+                }
+            })
+            XposedBridge.log("$TAG Hooked BlurDrawableShaderBaseStringKt.buildShaderString")
+        } catch (t: Throwable) {
+            XposedBridge.log("$TAG Failed to hook buildShaderString: ${t.message}")
+        }
+    }
+
+    private fun hookDrawableShaderUniforms(classLoader: ClassLoader) {
+        try {
+            val clazz = XposedHelpers.findClass(
+                "com.oplus.posteffect.agsl.DrawableShader",
+                classLoader
+            )
+            XposedHelpers.findAndHookMethod(
+                clazz,
+                "setBaseUniform",
+                RuntimeShader::class.java,
+                object : XC_MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        val shader = param.args.firstOrNull() as? RuntimeShader ?: return
+                        pushLiquidGlassUniforms(shader)
+                    }
+                }
+            )
+            XposedBridge.log("$TAG Hooked DrawableShader.setBaseUniform")
+        } catch (t: Throwable) {
+            XposedBridge.log("$TAG Failed to hook DrawableShader.setBaseUniform: ${t.message}")
+        }
+    }
+
+    private fun pushLiquidGlassUniforms(shader: RuntimeShader) {
+        try {
+            val p = getPrefs()
+            val def = GlassConfig.PRESET_IOS26
+            val enabled = p.getBoolean(GlassConfig.KEY_ENABLED, def.enabled)
+            val refraction = p.getFloat(GlassConfig.KEY_REFRACTION, def.refraction)
+            val bevelPx = p.getFloat(GlassConfig.KEY_BEVEL, def.bevelPx)
+            val dispersion = p.getFloat(GlassConfig.KEY_DISPERSION, def.dispersion)
+            val specular = p.getFloat(GlassConfig.KEY_SPECULAR, def.specular)
+            val tint = p.getFloat(GlassConfig.KEY_TINT, def.tint)
+
+            shader.setFloatUniform("u_lgParams", refraction, bevelPx, dispersion, specular)
+            shader.setFloatUniform("u_lgParams2", tint, if (enabled) 1.0f else 0.0f, 0.0f, 0.0f)
+        } catch (_: IllegalArgumentException) {
+            // Shader instance was not patched with u_lgParams; ignore safely
+        } catch (_: Throwable) {
+            // Never crash SystemUI
+        }
+    }
+}

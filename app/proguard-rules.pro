@@ -1,0 +1,1 @@
+-keep class com.findn5.liquidglass.hook.** { *; }
