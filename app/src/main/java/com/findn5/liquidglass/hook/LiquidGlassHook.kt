@@ -104,6 +104,7 @@ float2 lgCalcNormal(float2 p, float2 b, float r) {
     private var prefs: XSharedPreferences? = null
     @Volatile
     private var lastReloadMs: Long = 0L
+    private val validatedShaderCache = java.util.concurrent.ConcurrentHashMap<Int, Boolean>()
 
     private fun getPrefs(): XSharedPreferences {
         val existing = prefs ?: XSharedPreferences(MODULE_PKG, GlassConfig.PREFS_NAME).also {
@@ -152,8 +153,14 @@ float2 lgCalcNormal(float2 p, float2 b, float r) {
                     val sb = param.args.firstOrNull() as? StringBuilder ?: return
                     val original = sb.toString()
 
-                    // Only patch shaders that contain OPPO's live background sampler & rectData
+                    // Only patch shaders that contain ALL required OPPO live-blur symbols
                     if (!original.contains("uniBDFBitmap") ||
+                        !original.contains("uMatrix") ||
+                        !original.contains("uMatrixParams") ||
+                        !original.contains("matrixScale") ||
+                        !original.contains("matrixTrans") ||
+                        !original.contains("rectData") ||
+                        !original.contains("inputColor") ||
                         !original.contains(MAIN_SIGNATURE) ||
                         !original.contains(INJECT_ANCHOR) ||
                         original.contains("u_lgParams")
@@ -166,7 +173,7 @@ float2 lgCalcNormal(float2 p, float2 b, float r) {
                     if (mainIdx < 0 || anchorIdx < 0) return
 
                     val insertAfterAnchor = anchorIdx + INJECT_ANCHOR.length
-                    val patched = buildString(original.length + 2200) {
+                    val patched = buildString(original.length + 2400) {
                         append(original, 0, mainIdx)
                         append(AGSL_HEADER_AND_HELPERS)
                         append('\n')
@@ -175,6 +182,19 @@ float2 lgCalcNormal(float2 p, float2 b, float r) {
                         append(AGSL_REFRACT_BODY)
                         append(original, insertAfterAnchor, original.length)
                     }
+
+                    // Pre-validate AGSL compilation (cached by hash) so no card ever fails to render
+                    val key = patched.hashCode()
+                    val isValid = validatedShaderCache.getOrPut(key) {
+                        try {
+                            RuntimeShader(patched)
+                            true
+                        } catch (e: Throwable) {
+                            XposedBridge.log("$TAG Skip incompatible shader variant: ${e.message}")
+                            false
+                        }
+                    }
+                    if (!isValid) return
 
                     sb.setLength(0)
                     sb.append(patched)
