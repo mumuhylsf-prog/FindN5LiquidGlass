@@ -1,10 +1,6 @@
 package com.findn5.liquidtabfix
 
 import android.app.Activity
-import android.content.Context
-import android.content.ContextWrapper
-import android.content.res.Configuration
-import android.os.Bundle
 import android.os.Process
 import android.os.SystemClock
 import android.util.Log
@@ -34,6 +30,7 @@ class LiquidTabFixHook : XposedModule() {
         private const val BILI_PKG = "tv.danmaku.bili"
         private const val BILI_MAIN_ACTIVITY = "tv.danmaku.bili.MainActivityV2"
         private const val BILI_STORY_ACTIVITY = "com.bilibili.video.story.StoryVideoActivity"
+
         private const val GLASS_HOST_CLASS = "io.github.offlineglass.hook.GlassHostLayout"
         private const val BILI_TOP_OVERLAY_CLASS =
             "io.github.offlineglass.hook.adapters.bilibili.BilibiliHomeLayoutHooks\$Overlay"
@@ -45,9 +42,10 @@ class LiquidTabFixHook : XposedModule() {
 
     private val attachedXhs = Collections.newSetFromMap(WeakHashMap<Activity, Boolean>())
     private val attachedBiliStory = Collections.newSetFromMap(WeakHashMap<Activity, Boolean>())
-    private val attachedBiliPrimaryGuard = Collections.newSetFromMap(WeakHashMap<Activity, Boolean>())
     private val attachedFoldResize = Collections.newSetFromMap(WeakHashMap<Activity, Boolean>())
+
     private val biliSessionHooked = AtomicBoolean(false)
+    private val glassRefWidthHooked = AtomicBoolean(false)
 
     private fun logInfo(msg: String) {
         try {
@@ -64,70 +62,28 @@ class LiquidTabFixHook : XposedModule() {
 
         val userId = Process.myUid() / 100000
         val isPrimaryUser = (userId == 0)
-        val isDualUser = (userId == 999)
 
         try {
-            // 0. For User 999 Bilibili: clamp Configuration in attachBaseContext BEFORE Activity.onCreate
-            if (pkg == BILI_PKG && isDualUser) {
-                val attachBase = ContextWrapper::class.java.getDeclaredMethod("attachBaseContext", Context::class.java)
-                hook(attachBase)
-                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
-                    .intercept { chain ->
-                        val self = chain.thisObject
-                        if (self != null && self.javaClass.name == BILI_MAIN_ACTIVITY) {
-                            val base = chain.getArg(0) as? Context
-                            if (base != null) {
-                                clampConfigToPhoneWidth(base.resources?.configuration)
-                            }
-                        }
-                        chain.proceed()
-                    }
-            }
-
-            // 1. Hook Activity.onCreate
-            val onCreate = Activity::class.java.getDeclaredMethod("onCreate", Bundle::class.java)
-            hook(onCreate)
+            // 1. Synchronous catch on View.onAttachedToWindow:
+            //    - Catches BilibiliHomeLayoutHooks$Overlay at any depth for User 0 BEFORE Session.suppress() runs
+            //    - Catches GlassHostLayout to hook getBottomBarReferenceWidth$app() so fold/unfold width is exact
+            val onAttached = View::class.java.getDeclaredMethod("onAttachedToWindow")
+            hook(onAttached)
                 .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                 .intercept { chain ->
-                    val act = chain.thisObject as? Activity
-                    if (act != null && pkg == BILI_PKG && act.javaClass.name == BILI_MAIN_ACTIVITY && isDualUser) {
-                        clampConfigToPhoneWidth(act.resources?.configuration)
-                        clampConfigToPhoneWidth(act.application?.resources?.configuration)
-                    }
-                    val res = chain.proceed()
-                    if (act != null && pkg == BILI_PKG && act.javaClass.name == BILI_MAIN_ACTIVITY && isPrimaryUser) {
-                        installPrimaryTopBarGuard(act)
-                    }
-                    res
-                }
-
-            // 2. Hook Activity.onConfigurationChanged (both fold/unfold bottom-bar resize & User 999 phone top-bar)
-            val onConfigChanged = Activity::class.java.getDeclaredMethod(
-                "onConfigurationChanged",
-                Configuration::class.java
-            )
-            hook(onConfigChanged)
-                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
-                .intercept { chain ->
-                    val act = chain.thisObject as? Activity
-                    if (act != null && pkg == BILI_PKG && act.javaClass.name == BILI_MAIN_ACTIVITY && isDualUser) {
-                        val newCfg = chain.getArg(0) as? Configuration
-                        clampConfigToPhoneWidth(newCfg)
-                        clampConfigToPhoneWidth(act.resources?.configuration)
-                        clampConfigToPhoneWidth(act.application?.resources?.configuration)
-                    }
-                    val res = chain.proceed()
-                    if (act != null && (act.javaClass.name == BILI_MAIN_ACTIVITY || act.javaClass.name == XHS_INDEX_ACTIVITY)) {
-                        val decor = act.window?.decorView
-                        if (decor != null) {
-                            decor.post { refreshBottomGlassWidth(decor) }
-                            decor.postDelayed({ refreshBottomGlassWidth(decor) }, 260L)
+                    val v = chain.thisObject as? View
+                    if (v != null) {
+                        val cname = v.javaClass.name
+                        if (pkg == BILI_PKG && isPrimaryUser && cname == BILI_TOP_OVERLAY_CLASS) {
+                            disableBiliTopOverlayAndSession(v)
+                        } else if (cname == GLASS_HOST_CLASS) {
+                            hookGlassHostRefWidth(v)
                         }
                     }
-                    res
+                    chain.proceed()
                 }
 
-            // 3. Hook Activity.onResume
+            // 2. Hook Activity.onResume for XHS search hide, Bili story comment fix, and fold/unfold resize watcher
             val onResume = Activity::class.java.getDeclaredMethod("onResume")
             hook(onResume)
                 .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
@@ -143,22 +99,43 @@ class LiquidTabFixHook : XposedModule() {
                             attachXhsFix(act)
                         } else if (pkg == BILI_PKG && clsName == BILI_STORY_ACTIVITY) {
                             attachBiliStoryFix(act)
-                        } else if (pkg == BILI_PKG && clsName == BILI_MAIN_ACTIVITY && isPrimaryUser) {
-                            installPrimaryTopBarGuard(act)
                         }
                     }
                     res
                 }
 
-            logInfo("Loaded v1.0.6 for $pkg (userId=$userId)")
+            logInfo("Loaded v1.0.7 for $pkg (userId=$userId)")
         } catch (t: Throwable) {
             logInfo("Failed to hook $pkg: ${t.message}")
         }
     }
 
     // -------------------------------------------------------------------------
-    // Fold/Unfold bottom GlassHostLayout width refresh (fixes unfolded->folded overflow)
+    // Fix A: Clamp GlassHostLayout reference width to actual DecorView width on fold/unfold
     // -------------------------------------------------------------------------
+    private fun hookGlassHostRefWidth(host: View) {
+        if (!glassRefWidthHooked.compareAndSet(false, true)) return
+        try {
+            val m = host.javaClass.getDeclaredMethod("getBottomBarReferenceWidth\$app")
+            hook(m)
+                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                .intercept { chain ->
+                    val orig = (chain.proceed() as? Int) ?: 0
+                    val target = chain.thisObject as? View
+                    val rootW = target?.rootView?.width ?: 0
+                    if (rootW > 0 && (orig <= 0 || orig > rootW)) {
+                        rootW
+                    } else {
+                        orig
+                    }
+                }
+            logInfo("Hooked GlassHostLayout.getBottomBarReferenceWidth\$app")
+        } catch (t: Throwable) {
+            glassRefWidthHooked.set(false)
+            logInfo("Failed to hook getBottomBarReferenceWidth\$app: ${t.message}")
+        }
+    }
+
     private fun attachFoldResizeWatcher(activity: Activity) {
         val decor = activity.window?.decorView ?: return
         if (!attachedFoldResize.add(activity)) {
@@ -171,8 +148,10 @@ class LiquidTabFixHook : XposedModule() {
             val newW = right - left
             if (newW > 0 && newW != lastDecorW) {
                 lastDecorW = newW
+                logInfo("Decor width changed -> $newW, refreshing bottom GlassHostLayout")
                 v.post { refreshBottomGlassWidth(v) }
-                v.postDelayed({ refreshBottomGlassWidth(v) }, 260L)
+                v.postDelayed({ refreshBottomGlassWidth(v) }, 220L)
+                v.postDelayed({ refreshBottomGlassWidth(v) }, 600L)
             }
         }
         decor.post { refreshBottomGlassWidth(decor) }
@@ -188,24 +167,11 @@ class LiquidTabFixHook : XposedModule() {
         val maxAllowedW = (decorW - sidePad * 2).coerceAtLeast(240)
 
         visitAllByClassName(decor, GLASS_HOST_CLASS) { host ->
-            // Only adjust bottom navigation GlassHostLayout (lower half of screen)
             if (host.top < decorH / 2 && host.bottom < decorH / 2) return@visitAllByClassName
 
-            // First ask LiquidTab itself to recalculate layout for the new screen width
-            try {
-                val m = host.javaClass.getDeclaredMethod("updateHostLayoutForConfig")
-                m.isAccessible = true
-                m.invoke(host)
-            } catch (_: Throwable) {
-            }
-
-            // Safety clamp if GlassHostLayout still overflows the folded screen width
-            val lp = host.layoutParams ?: return@visitAllByClassName
-            val overflows = (lp.width > maxAllowedW) ||
-                (host.width > maxAllowedW) ||
-                (host.left < 0) ||
-                (host.right > decorW)
-            if (overflows) {
+            // First reset overflowing LayoutParams BEFORE asking LiquidTab to recalculate
+            val lp = host.layoutParams
+            if (lp != null && (lp.width > maxAllowedW || host.width > maxAllowedW || host.left < 0 || host.right > decorW)) {
                 lp.width = maxAllowedW
                 if (lp is FrameLayout.LayoutParams) {
                     lp.gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
@@ -217,76 +183,29 @@ class LiquidTabFixHook : XposedModule() {
                 }
                 host.layoutParams = lp
                 if (host.translationX != 0f) host.translationX = 0f
-                host.requestLayout()
-            }
-        }
-    }
-
-    // -------------------------------------------------------------------------
-    // Dual-App Bilibili (User 999): keep phone screenWidthDp + SCREENLAYOUT_SIZE_NORMAL
-    // so Bilibili inflates the 2-row phone top bar that LiquidTab binds to
-    // -------------------------------------------------------------------------
-    private fun clampConfigToPhoneWidth(cfg: Configuration?) {
-        if (cfg == null) return
-        if (cfg.screenWidthDp >= 580) {
-            cfg.screenWidthDp = 413
-        }
-        if (cfg.smallestScreenWidthDp >= 580) {
-            cfg.smallestScreenWidthDp = 413
-        }
-        val sizeMask = cfg.screenLayout and Configuration.SCREENLAYOUT_SIZE_MASK
-        if (sizeMask == Configuration.SCREENLAYOUT_SIZE_LARGE ||
-            sizeMask == Configuration.SCREENLAYOUT_SIZE_XLARGE
-        ) {
-            cfg.screenLayout = (cfg.screenLayout and Configuration.SCREENLAYOUT_SIZE_MASK.inv()) or
-                Configuration.SCREENLAYOUT_SIZE_NORMAL
-        }
-    }
-
-    // -------------------------------------------------------------------------
-    // Primary Bilibili (User 0): short-circuit LiquidTab's BilibiliHomeLayoutHooks$Session
-    // -------------------------------------------------------------------------
-    private fun installPrimaryTopBarGuard(activity: Activity) {
-        val decor = activity.window?.decorView as? ViewGroup ?: return
-        if (!attachedBiliPrimaryGuard.add(activity)) {
-            scanAndDisableBiliTopOverlay(decor)
-            return
-        }
-
-        val listener = object : ViewGroup.OnHierarchyChangeListener {
-            override fun onChildViewAdded(parent: View?, child: View?) {
-                if (child == null) return
-                if (child.javaClass.name == BILI_TOP_OVERLAY_CLASS) {
-                    disableBiliTopOverlayAndSession(child)
-                }
             }
 
-            override fun onChildViewRemoved(parent: View?, child: View?) {}
-        }
-
-        decor.setOnHierarchyChangeListener(listener)
-        val content = decor.findViewById<ViewGroup>(android.R.id.content)
-        if (content != null && content !== decor) {
-            content.setOnHierarchyChangeListener(listener)
-        }
-
-        scanAndDisableBiliTopOverlay(decor)
-        decor.post { scanAndDisableBiliTopOverlay(decor) }
-        decor.postDelayed({ scanAndDisableBiliTopOverlay(decor) }, 400L)
-    }
-
-    private fun scanAndDisableBiliTopOverlay(root: View) {
-        if (root.javaClass.name == BILI_TOP_OVERLAY_CLASS) {
-            disableBiliTopOverlayAndSession(root)
-            return
-        }
-        if (root is ViewGroup) {
-            for (i in 0 until root.childCount) {
-                scanAndDisableBiliTopOverlay(root.getChildAt(i))
+            // Now let LiquidTab recompute its internal tab spacing & backdrop for the new width
+            try {
+                val m = host.javaClass.getDeclaredMethod("updateHostLayoutForConfig")
+                m.isAccessible = true
+                m.invoke(host)
+            } catch (_: Throwable) {
             }
+
+            // Post-check clamp in case updateHostLayoutForConfig still exceeded decorW
+            val lpAfter = host.layoutParams
+            if (lpAfter != null && lpAfter.width > maxAllowedW) {
+                lpAfter.width = maxAllowedW
+                host.layoutParams = lpAfter
+            }
+            host.requestLayout()
         }
     }
 
+    // -------------------------------------------------------------------------
+    // Fix B: Primary Bilibili (User 0) — disable LiquidTab top-bar overlay & Session
+    // -------------------------------------------------------------------------
     private fun disableBiliTopOverlayAndSession(overlay: View) {
         if (overlay.visibility != View.GONE) overlay.visibility = View.GONE
         if (overlay.alpha != 0f) overlay.alpha = 0f
@@ -315,7 +234,7 @@ class LiquidTabFixHook : XposedModule() {
     }
 
     // -------------------------------------------------------------------------
-    // Xiaohongshu top-right native search pill
+    // Fix C: Xiaohongshu top-right native search pill
     // -------------------------------------------------------------------------
     private fun attachXhsFix(activity: Activity) {
         val decor = activity.window?.decorView ?: return
@@ -383,7 +302,7 @@ class LiquidTabFixHook : XposedModule() {
     }
 
     // -------------------------------------------------------------------------
-    // Bilibili portrait StoryVideoActivity danmaku bar during comments
+    // Fix D: Bilibili portrait StoryVideoActivity danmaku bar during comments
     // -------------------------------------------------------------------------
     private fun attachBiliStoryFix(activity: Activity) {
         val decor = activity.window?.decorView ?: return
