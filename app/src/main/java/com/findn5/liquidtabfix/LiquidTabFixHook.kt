@@ -39,9 +39,11 @@ class LiquidTabFixHook : XposedModule() {
         private const val BILI_PKG = "tv.danmaku.bili"
         private const val BILI_MAIN_ACTIVITY = "tv.danmaku.bili.MainActivityV2"
         private const val BILI_STORY_ACTIVITY = "com.bilibili.video.story.StoryVideoActivity"
+        private const val BILI_TOP_OVERLAY_CLASS =
+            "io.github.offlineglass.hook.adapters.bilibili.BilibiliHomeLayoutHooks\$Overlay"
 
         private const val TAG_HIDDEN_BY_FIX = 0x5F17A801
-        private const val TAG_TOP_GLASS_APPLIED = 0x5F17A802
+        private const val TAG_FALLBACK_BG = 0x5F17A802
 
         private const val LIQUID_GLASS_TOP_AGSL = """
             uniform float2 uSize;
@@ -63,41 +65,37 @@ class LiquidTabFixHook : XposedModule() {
                 float edge = max(-d, 0.0);
                 float aa = smoothstep(1.0, -0.5, d);
 
-                // Outward approximate normal for directional glass rim lighting
                 float2 n = normalize(p / max(halfSize, float2(1.0)) + float2(0.0001));
                 float2 lightDir = normalize(float2(-0.55, -0.83));
                 float spec1 = max(dot(n, lightDir), 0.0);
                 float spec2 = max(dot(n, -lightDir), 0.0);
 
-                // Convex glass bevel rim + subtle prismatic chromatic sheen
-                float outerRim = smoothstep(3.5, 0.0, edge);
-                float innerBevel = smoothstep(22.0, 2.0, edge) * smoothstep(0.0, 4.0, edge);
+                float outerRim = smoothstep(3.2, 0.0, edge);
+                float innerBevel = smoothstep(20.0, 2.0, edge) * smoothstep(0.0, 3.5, edge);
 
-                // Base translucent glass tint (light vs dark mode)
                 half3 lightBase = half3(0.96, 0.97, 1.00);
                 half3 darkBase  = half3(0.11, 0.13, 0.17);
                 half3 baseRgb = mix(lightBase, darkBase, half(uDark));
-                float baseAlpha = mix(0.62, 0.68, uDark);
+                float baseAlpha = mix(0.58, 0.66, uDark);
 
-                // Top-to-bottom subtle gloss reflection
                 float vGrad = clamp(1.0 - fragCoord.y / max(uSize.y, 1.0), 0.0, 1.0);
-                float topSheen = pow(vGrad, 2.2) * mix(0.24, 0.14, uDark);
+                float topSheen = pow(vGrad, 2.2) * mix(0.22, 0.12, uDark);
 
-                // Prismatic edge dispersion (cool cyan top-left, soft rose bottom-right)
-                half3 prism = mix(half3(0.76, 0.94, 1.00), half3(1.00, 0.84, 0.96), half(spec2));
-                float rimIntensity = outerRim * (0.38 + 0.62 * pow(spec1, 1.8) + 0.35 * pow(spec2, 2.2));
-                float bevelGlow = innerBevel * mix(0.16, 0.12, uDark);
+                half3 prism = mix(half3(0.78, 0.95, 1.00), half3(1.00, 0.86, 0.96), half(spec2));
+                float rimIntensity = outerRim * (0.36 + 0.64 * pow(spec1, 1.8) + 0.34 * pow(spec2, 2.2));
+                float bevelGlow = innerBevel * mix(0.14, 0.10, uDark);
 
-                half3 rgb = baseRgb + half3(topSheen) + prism * half(rimIntensity * mix(0.55, 0.45, uDark) + bevelGlow);
+                half3 rgb = baseRgb + half3(topSheen) + prism * half(rimIntensity * mix(0.52, 0.42, uDark) + bevelGlow);
                 rgb = clamp(rgb, half3(0.0), half3(1.0));
-                float alpha = clamp((baseAlpha + rimIntensity * 0.34 + bevelGlow * 0.25) * aa, 0.0, 0.96);
+                float alpha = clamp((baseAlpha + rimIntensity * 0.32 + bevelGlow * 0.22) * aa, 0.0, 0.94);
                 return half4(rgb * half(alpha), half(alpha));
             }
         """
     }
 
-    private val attachedActivities = Collections.newSetFromMap(WeakHashMap<Activity, Boolean>())
-    private val attachedDualTopGlass = Collections.newSetFromMap(WeakHashMap<Activity, Boolean>())
+    private val attachedXhs = Collections.newSetFromMap(WeakHashMap<Activity, Boolean>())
+    private val attachedBiliStory = Collections.newSetFromMap(WeakHashMap<Activity, Boolean>())
+    private val attachedBiliMain = Collections.newSetFromMap(WeakHashMap<Activity, Boolean>())
 
     override fun onPackageReady(param: XposedModuleInterface.PackageReadyParam) {
         val pkg = param.packageName
@@ -105,7 +103,8 @@ class LiquidTabFixHook : XposedModule() {
         if (!param.isFirstPackage) return
 
         val userId = Process.myUid() / 100000
-        val isDualApp = (userId == 999)
+        val isPrimaryUser = (userId == 0)
+        val isDualUser = (userId == 999)
 
         try {
             val onResume = Activity::class.java.getDeclaredMethod("onResume")
@@ -120,13 +119,17 @@ class LiquidTabFixHook : XposedModule() {
                             attachXhsFix(act)
                         } else if (pkg == BILI_PKG && clsName == BILI_STORY_ACTIVITY) {
                             attachBiliStoryFix(act)
-                        } else if (pkg == BILI_PKG && clsName == BILI_MAIN_ACTIVITY && isDualApp) {
-                            attachBiliDualTopGlass(act)
+                        } else if (pkg == BILI_PKG && clsName == BILI_MAIN_ACTIVITY) {
+                            if (isPrimaryUser) {
+                                attachBiliPrimaryDisableTopGlass(act)
+                            } else if (isDualUser) {
+                                attachBiliDualKeepTopGlass(act)
+                            }
                         }
                     }
                     res
                 }
-            Log.i(TAG, "Hooked Activity.onResume for $pkg (userId=$userId, isDualApp=$isDualApp)")
+            Log.i(TAG, "Hooked Activity.onResume for $pkg (userId=$userId)")
         } catch (t: Throwable) {
             Log.e(TAG, "Failed to hook Activity.onResume for $pkg: ${t.message}")
         }
@@ -137,7 +140,7 @@ class LiquidTabFixHook : XposedModule() {
     // -------------------------------------------------------------------------
     private fun attachXhsFix(activity: Activity) {
         val decor = activity.window?.decorView ?: return
-        if (!attachedActivities.add(activity)) {
+        if (!attachedXhs.add(activity)) {
             decor.post { hideXhsTopRightSearch(decor, WeakReference(null)) }
             return
         }
@@ -162,7 +165,7 @@ class LiquidTabFixHook : XposedModule() {
 
         decor.post(runner)
         decor.postDelayed(runner, 400L)
-        Log.i(TAG, "Attached Xiaohongshu top-right search fix to IndexActivityV2")
+        Log.i(TAG, "Attached Xiaohongshu top-right search fix")
     }
 
     private fun hideXhsTopRightSearch(decor: View, cachedRef: WeakReference<View>): WeakReference<View> {
@@ -206,16 +209,12 @@ class LiquidTabFixHook : XposedModule() {
     // -------------------------------------------------------------------------
     private fun attachBiliStoryFix(activity: Activity) {
         val decor = activity.window?.decorView ?: return
-        if (!attachedActivities.add(activity)) return
+        if (!attachedBiliStory.add(activity)) return
 
         val res = activity.resources
         val commentContainerId = res.getIdentifier("story_comment_container", "id", BILI_PKG)
         val danmakuLayerId = res.getIdentifier("story_ctrl_layer_danmaku", "id", BILI_PKG)
-
-        if (commentContainerId == 0 || danmakuLayerId == 0) {
-            Log.w(TAG, "Bili IDs missing: comment=$commentContainerId danmaku=$danmakuLayerId")
-            return
-        }
+        if (commentContainerId == 0 || danmakuLayerId == 0) return
 
         val loc = IntArray(2)
         var lastCheckMs = 0L
@@ -260,58 +259,116 @@ class LiquidTabFixHook : XposedModule() {
             } catch (_: Throwable) {
             }
         }
-
-        Log.i(TAG, "Attached Bilibili StoryVideoActivity comment-danmaku fix")
     }
 
     // -------------------------------------------------------------------------
-    // Fix 3: Dual-App Bilibili (User 999 ONLY) — Top Bar Liquid Glass
+    // Fix 3A: Primary Bilibili (User 0) — NEVER show LiquidTab top glass
+    // (folded OR unfolded), always preserve native top bar & theme decoration
     // -------------------------------------------------------------------------
-    private fun attachBiliDualTopGlass(activity: Activity) {
+    private fun attachBiliPrimaryDisableTopGlass(activity: Activity) {
         val decor = activity.window?.decorView ?: return
-        if (!attachedDualTopGlass.add(activity)) {
-            decor.post { applyBiliDualTopGlass(activity, decor) }
-            return
-        }
+        if (!attachedBiliMain.add(activity)) return
+
+        val res = activity.resources
+        val topIds = listOf(
+            "app_bar", "main_top_layout", "nav_top_bar",
+            "top_bar_fixed", "top_bar_collapsible", "tabs_layout",
+            "tabs", "avatar_layout", "expand_search", "message"
+        ).map { res.getIdentifier(it, "id", BILI_PKG) }.filter { it != 0 }.toIntArray()
 
         var lastCheckMs = 0L
-        decor.viewTreeObserver.addOnGlobalLayoutListener {
-            val now = SystemClock.uptimeMillis()
-            if (now - lastCheckMs >= 180L) {
-                lastCheckMs = now
-                try {
-                    applyBiliDualTopGlass(activity, decor)
-                } catch (_: Throwable) {
+
+        fun disableTopGlass() {
+            // Hide LiquidTab's top-bar overlay regardless of fold/unfold state
+            visitAllByClassName(decor, BILI_TOP_OVERLAY_CLASS) { overlay ->
+                if (overlay.visibility != View.GONE) overlay.visibility = View.GONE
+                if (overlay.alpha != 0f) overlay.alpha = 0f
+            }
+            // Restore native Bilibili top bar & theme decoration
+            for (id in topIds) {
+                updateAllById(decor, id) { v ->
+                    if (v.visibility == View.INVISIBLE) v.visibility = View.VISIBLE
+                    if (v.visibility == View.VISIBLE) {
+                        if (v.alpha < 0.99f) v.alpha = 1f
+                        if (v.translationY < -8f) v.translationY = 0f
+                    }
                 }
             }
         }
 
-        decor.post { applyBiliDualTopGlass(activity, decor) }
-        decor.postDelayed({ applyBiliDualTopGlass(activity, decor) }, 500L)
-        Log.i(TAG, "Attached User 999 Bilibili top liquid glass")
+        decor.viewTreeObserver.addOnPreDrawListener(object : ViewTreeObserver.OnPreDrawListener {
+            override fun onPreDraw(): Boolean {
+                val now = SystemClock.uptimeMillis()
+                if (now - lastCheckMs >= 80L) {
+                    lastCheckMs = now
+                    try {
+                        disableTopGlass()
+                    } catch (_: Throwable) {
+                    }
+                }
+                return true
+            }
+        })
+
+        decor.viewTreeObserver.addOnGlobalLayoutListener {
+            try {
+                disableTopGlass()
+            } catch (_: Throwable) {
+            }
+        }
+
+        decor.post { disableTopGlass() }
+        decor.postDelayed({ disableTopGlass() }, 350L)
+        Log.i(TAG, "Attached User 0 Bilibili top-glass suppression (native top decor preserved)")
     }
 
-    private fun applyBiliDualTopGlass(activity: Activity, decor: View) {
+    // -------------------------------------------------------------------------
+    // Fix 3B: Dual-App Bilibili (User 999) — ALWAYS have top liquid glass
+    // Uses LiquidTab's native BilibiliHomeLayoutHooks$Overlay whenever bound;
+    // falls back to lightweight AGSL glass header on unfolded cold-start
+    // -------------------------------------------------------------------------
+    private fun attachBiliDualKeepTopGlass(activity: Activity) {
+        val decor = activity.window?.decorView ?: return
+        if (!attachedBiliMain.add(activity)) return
+
         val res = activity.resources
         val density = res.displayMetrics.density
-        val isDark = (res.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+        val headerCandidateIds = listOf(
+            "app_bar", "main_top_layout", "nav_top_bar", "top_bar_fixed", "tabs_layout"
+        ).map { res.getIdentifier(it, "id", BILI_PKG) }.filter { it != 0 }.toIntArray()
 
-        val topBarCandidateNames = listOf(
-            "app_bar",
-            "main_top_layout",
-            "nav_top_bar",
-            "top_bar_fixed",
-            "tabs_layout"
-        )
+        var lastCheckMs = 0L
 
-        var styledHeader = false
-        for (name in topBarCandidateNames) {
-            val id = res.getIdentifier(name, "id", BILI_PKG)
-            if (id == 0) continue
-            updateAllById(decor, id) { v ->
-                if (!v.isShown || v.width <= 0 || v.height <= 0 || v.height > (220f * density).toInt()) return@updateAllById
-                if (!styledHeader) {
-                    // Style the primary top bar container with AGSL Liquid Glass
+        fun ensureDualTopGlass() {
+            var nativeOverlayActive = false
+            visitAllByClassName(decor, BILI_TOP_OVERLAY_CLASS) { overlay ->
+                if (overlay.visibility == View.VISIBLE && overlay.alpha > 0.05f && overlay.height > 0) {
+                    nativeOverlayActive = true
+                }
+            }
+
+            val isDark = (res.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+
+            if (nativeOverlayActive) {
+                // LiquidTab's native top liquid glass is active — remove any fallback drawable cleanly
+                for (id in headerCandidateIds) {
+                    updateAllById(decor, id) { v ->
+                        if (v.getTag(TAG_FALLBACK_BG) == true) {
+                            v.setTag(TAG_FALLBACK_BG, null)
+                            v.background = null
+                        }
+                    }
+                }
+                return
+            }
+
+            // Unfolded cold-start fallback: apply subtle AGSL liquid glass to the visible top bar
+            var styled = false
+            for (id in headerCandidateIds) {
+                if (styled) break
+                updateAllById(decor, id) { v ->
+                    if (styled) return@updateAllById
+                    if (!v.isShown || v.width <= 0 || v.height <= 0 || v.height > (200f * density).toInt()) return@updateAllById
                     val existing = v.background as? LiquidGlassBarDrawable
                     if (existing != null) {
                         existing.updateTheme(isDark)
@@ -322,35 +379,27 @@ class LiquidTabFixHook : XposedModule() {
                             insetVPx = 2f * density,
                             isDark = isDark
                         )
-                        v.elevation = 6f * density
-                        v.setTag(TAG_TOP_GLASS_APPLIED, true)
+                        v.setTag(TAG_FALLBACK_BG, true)
                     }
-                    styledHeader = true
-                } else if (v.getTag(TAG_TOP_GLASS_APPLIED) != true) {
-                    // Clear opaque backgrounds on nested child bars so parent liquid glass shows through
-                    v.setBackgroundColor(Color.TRANSPARENT)
+                    styled = true
                 }
             }
         }
 
-        // Also style the top search pill (`expand_search`) as a crystal glass capsule
-        val searchId = res.getIdentifier("expand_search", "id", BILI_PKG)
-        if (searchId != 0) {
-            updateAllById(decor, searchId) { sv ->
-                if (!sv.isShown || sv.width <= 0 || sv.height <= 0) return@updateAllById
-                val existing = sv.background as? LiquidGlassBarDrawable
-                if (existing != null) {
-                    existing.updateTheme(isDark)
-                } else {
-                    sv.background = LiquidGlassBarDrawable(
-                        cornerRadiusPx = (sv.height * 0.5f).coerceAtLeast(18f * density),
-                        insetHPx = 0f,
-                        insetVPx = 0f,
-                        isDark = isDark
-                    )
+        decor.viewTreeObserver.addOnGlobalLayoutListener {
+            val now = SystemClock.uptimeMillis()
+            if (now - lastCheckMs >= 150L) {
+                lastCheckMs = now
+                try {
+                    ensureDualTopGlass()
+                } catch (_: Throwable) {
                 }
             }
         }
+
+        decor.post { ensureDualTopGlass() }
+        decor.postDelayed({ ensureDualTopGlass() }, 450L)
+        Log.i(TAG, "Attached User 999 Bilibili top liquid glass keeper")
     }
 
     private class LiquidGlassBarDrawable(
@@ -447,6 +496,17 @@ class LiquidTabFixHook : XposedModule() {
             }
         }
         return null
+    }
+
+    private fun visitAllByClassName(root: View, className: String, action: (View) -> Unit) {
+        if (root.javaClass.name == className) {
+            action(root)
+        }
+        if (root is ViewGroup) {
+            for (i in 0 until root.childCount) {
+                visitAllByClassName(root.getChildAt(i), className, action)
+            }
+        }
     }
 
     private fun isCommentSheetActuallyOpen(root: View, targetId: Int, decorH: Int, loc: IntArray): Boolean {
