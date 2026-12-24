@@ -2,6 +2,7 @@ package com.findn5.liquidglass
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.Intent
 import android.content.SharedPreferences
 import android.os.Bundle
 import android.widget.LinearLayout
@@ -176,6 +177,7 @@ class MainActivity : AppCompatActivity() {
                 valueFrom = min
                 valueTo = max
                 stepSize = step
+                isTickVisible = false
                 addOnChangeListener { _, value, fromUser ->
                     if (fromUser && !updatingUi) {
                         onChanged(value)
@@ -232,6 +234,19 @@ class MainActivity : AppCompatActivity() {
         refreshUiFromPrefs()
     }
 
+    private fun broadcastCurrentConfig() {
+        val def = GlassConfig.PRESET_IOS26
+        val intent = Intent(GlassConfig.ACTION_UPDATE_CONFIG).apply {
+            putExtra(GlassConfig.KEY_ENABLED, prefs.getBoolean(GlassConfig.KEY_ENABLED, def.enabled))
+            putExtra(GlassConfig.KEY_REFRACTION, prefs.getFloat(GlassConfig.KEY_REFRACTION, def.refraction))
+            putExtra(GlassConfig.KEY_BEVEL, prefs.getFloat(GlassConfig.KEY_BEVEL, def.bevelPx))
+            putExtra(GlassConfig.KEY_DISPERSION, prefs.getFloat(GlassConfig.KEY_DISPERSION, def.dispersion))
+            putExtra(GlassConfig.KEY_SPECULAR, prefs.getFloat(GlassConfig.KEY_SPECULAR, def.specular))
+            putExtra(GlassConfig.KEY_TINT, prefs.getFloat(GlassConfig.KEY_TINT, def.tint))
+        }
+        sendBroadcast(intent)
+    }
+
     private fun applyPreset(preset: GlassPreset) {
         prefs.edit()
             .putString(GlassConfig.KEY_PRESET, preset.id)
@@ -241,7 +256,8 @@ class MainActivity : AppCompatActivity() {
             .putFloat(GlassConfig.KEY_DISPERSION, preset.dispersion)
             .putFloat(GlassConfig.KEY_SPECULAR, preset.specular)
             .putFloat(GlassConfig.KEY_TINT, preset.tint)
-            .apply()
+            .commit()
+        broadcastCurrentConfig()
         refreshUiFromPrefs()
     }
 
@@ -250,7 +266,8 @@ class MainActivity : AppCompatActivity() {
             .putString(GlassConfig.KEY_PRESET, "custom")
             .putBoolean(GlassConfig.KEY_ENABLED, true)
             .apply(block)
-            .apply()
+            .commit()
+        broadcastCurrentConfig()
         refreshUiFromPrefs()
     }
 

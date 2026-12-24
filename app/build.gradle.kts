@@ -11,8 +11,8 @@ android {
         applicationId = "com.findn5.liquidglass"
         minSdk = 34
         targetSdk = 35
-        versionCode = 3
-        versionName = "1.0.2-findn5"
+        versionCode = 4
+        versionName = "1.0.3-findn5"
     }
 
     buildTypes {

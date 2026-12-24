@@ -14,6 +14,7 @@ data class GlassPreset(
 
 object GlassConfig {
     const val PREFS_NAME = "liquid_glass_prefs"
+    const val ACTION_UPDATE_CONFIG = "com.findn5.liquidglass.ACTION_UPDATE_CONFIG"
 
     const val KEY_PRESET = "preset"
     const val KEY_ENABLED = "enabled"

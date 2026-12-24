@@ -1,6 +1,12 @@
 package com.findn5.liquidglass.hook
 
+import android.app.Application
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.graphics.RuntimeShader
+import android.os.Build
 import com.findn5.liquidglass.GlassConfig
 import de.robv.android.xposed.IXposedHookLoadPackage
 import de.robv.android.xposed.XC_MethodHook
@@ -8,6 +14,11 @@ import de.robv.android.xposed.XSharedPreferences
 import de.robv.android.xposed.XposedBridge
 import de.robv.android.xposed.XposedHelpers
 import de.robv.android.xposed.callbacks.XC_LoadPackage
+import java.util.Collections
+import java.util.WeakHashMap
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 class LiquidGlassHook : IXposedHookLoadPackage {
 
@@ -111,20 +122,39 @@ float2 lgCalcNormal(float2 p, float2 b, float r) {
     private var prefs: XSharedPreferences? = null
     @Volatile
     private var lastReloadMs: Long = 0L
-    private val validatedShaderCache = java.util.concurrent.ConcurrentHashMap<Int, Boolean>()
+    private val validatedShaderCache = ConcurrentHashMap<Int, Boolean>()
 
-    private fun getPrefs(): XSharedPreferences {
-        val existing = prefs ?: XSharedPreferences(MODULE_PKG, GlassConfig.PREFS_NAME).also {
-            prefs = it
-        }
+    // Live in-memory config updated instantly via broadcast (fallback to XSharedPreferences on cold start)
+    @Volatile private var curEnabled: Boolean = GlassConfig.PRESET_IOS26.enabled
+    @Volatile private var curRefraction: Float = GlassConfig.PRESET_IOS26.refraction
+    @Volatile private var curBevel: Float = GlassConfig.PRESET_IOS26.bevelPx
+    @Volatile private var curDispersion: Float = GlassConfig.PRESET_IOS26.dispersion
+    @Volatile private var curSpecular: Float = GlassConfig.PRESET_IOS26.specular
+    @Volatile private var curTint: Float = GlassConfig.PRESET_IOS26.tint
+    @Volatile private var receivedBroadcast: Boolean = false
+
+    private val configVersion = AtomicLong(1L)
+    private val receiverRegistered = AtomicBoolean(false)
+    private val shaderVersions = Collections.synchronizedMap(WeakHashMap<RuntimeShader, Long>())
+
+    private fun syncFromPrefsIfNeeded() {
+        if (receivedBroadcast) return
         val now = System.currentTimeMillis()
-        if (now - lastReloadMs > 800L) {
-            lastReloadMs = now
-            if (existing.hasFileChanged()) {
-                existing.reload()
-            }
+        if (now - lastReloadMs < 1000L && prefs != null) return
+        lastReloadMs = now
+        try {
+            val p = prefs ?: XSharedPreferences(MODULE_PKG, GlassConfig.PREFS_NAME).also { prefs = it }
+            if (p.hasFileChanged()) p.reload()
+            val def = GlassConfig.PRESET_IOS26
+            curEnabled = p.getBoolean(GlassConfig.KEY_ENABLED, def.enabled)
+            curRefraction = p.getFloat(GlassConfig.KEY_REFRACTION, def.refraction)
+            curBevel = p.getFloat(GlassConfig.KEY_BEVEL, def.bevelPx)
+            curDispersion = p.getFloat(GlassConfig.KEY_DISPERSION, def.dispersion)
+            curSpecular = p.getFloat(GlassConfig.KEY_SPECULAR, def.specular)
+            curTint = p.getFloat(GlassConfig.KEY_TINT, def.tint)
+            configVersion.incrementAndGet()
+        } catch (_: Throwable) {
         }
-        return existing
     }
 
     override fun handleLoadPackage(lpparam: XC_LoadPackage.LoadPackageParam) {
@@ -145,8 +175,54 @@ float2 lgCalcNormal(float2 p, float2 b, float r) {
 
         if (lpparam.packageName !in TARGET_PKGS) return
 
+        syncFromPrefsIfNeeded()
+        hookLiveConfigReceiver()
         hookShaderBuilder(lpparam.classLoader)
         hookDrawableShaderUniforms(lpparam.classLoader)
+    }
+
+    private fun hookLiveConfigReceiver() {
+        try {
+            XposedHelpers.findAndHookMethod(
+                Application::class.java,
+                "onCreate",
+                object : XC_MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        if (!receiverRegistered.compareAndSet(false, true)) return
+                        val app = param.thisObject as? Application ?: return
+                        val filter = IntentFilter(GlassConfig.ACTION_UPDATE_CONFIG)
+                        val receiver = object : BroadcastReceiver() {
+                            override fun onReceive(context: Context?, intent: Intent?) {
+                                if (intent == null) return
+                                val def = GlassConfig.PRESET_IOS26
+                                curEnabled = intent.getBooleanExtra(GlassConfig.KEY_ENABLED, def.enabled)
+                                curRefraction = intent.getFloatExtra(GlassConfig.KEY_REFRACTION, def.refraction)
+                                curBevel = intent.getFloatExtra(GlassConfig.KEY_BEVEL, def.bevelPx)
+                                curDispersion = intent.getFloatExtra(GlassConfig.KEY_DISPERSION, def.dispersion)
+                                curSpecular = intent.getFloatExtra(GlassConfig.KEY_SPECULAR, def.specular)
+                                curTint = intent.getFloatExtra(GlassConfig.KEY_TINT, def.tint)
+                                receivedBroadcast = true
+                                val newVer = configVersion.incrementAndGet()
+                                // Immediately refresh every tracked live RuntimeShader
+                                val snapshot = synchronized(shaderVersions) { shaderVersions.keys.toList() }
+                                for (sh in snapshot) {
+                                    pushLiquidGlassUniforms(sh, newVer)
+                                }
+                            }
+                        }
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            app.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED)
+                        } else {
+                            @Suppress("DEPRECATION")
+                            app.registerReceiver(receiver, filter)
+                        }
+                        XposedBridge.log("$TAG Live config receiver registered in ${app.packageName}")
+                    }
+                }
+            )
+        } catch (t: Throwable) {
+            XposedBridge.log("$TAG Failed to register live config receiver: ${t.message}")
+        }
     }
 
     private fun hookShaderBuilder(classLoader: ClassLoader) {
@@ -226,31 +302,37 @@ float2 lgCalcNormal(float2 p, float2 b, float r) {
                 object : XC_MethodHook() {
                     override fun afterHookedMethod(param: MethodHookParam) {
                         val shader = param.args.firstOrNull() as? RuntimeShader ?: return
-                        pushLiquidGlassUniforms(shader)
+                        syncFromPrefsIfNeeded()
+                        pushLiquidGlassUniforms(shader, configVersion.get())
                     }
                 }
             )
-            XposedBridge.log("$TAG Hooked DrawableShader.setBaseUniform")
+            // Also refresh lazily whenever DrawableShader hands out its cached RuntimeShader
+            val onGetShader = object : XC_MethodHook() {
+                override fun afterHookedMethod(param: MethodHookParam) {
+                    val shader = param.result as? RuntimeShader ?: return
+                    val ver = configVersion.get()
+                    if (shaderVersions[shader] != ver) {
+                        pushLiquidGlassUniforms(shader, ver)
+                    }
+                }
+            }
+            XposedBridge.hookAllMethods(clazz, "getShaderDirect", onGetShader)
+            XposedBridge.hookAllMethods(clazz, "getShaderOrNull", onGetShader)
+            XposedBridge.log("$TAG Hooked DrawableShader uniforms & live refresh")
         } catch (t: Throwable) {
-            XposedBridge.log("$TAG Failed to hook DrawableShader.setBaseUniform: ${t.message}")
+            XposedBridge.log("$TAG Failed to hook DrawableShader: ${t.message}")
         }
     }
 
-    private fun pushLiquidGlassUniforms(shader: RuntimeShader) {
+    private fun pushLiquidGlassUniforms(shader: RuntimeShader, ver: Long) {
         try {
-            val p = getPrefs()
-            val def = GlassConfig.PRESET_IOS26
-            val enabled = p.getBoolean(GlassConfig.KEY_ENABLED, def.enabled)
-            val refraction = p.getFloat(GlassConfig.KEY_REFRACTION, def.refraction)
-            val bevelPx = p.getFloat(GlassConfig.KEY_BEVEL, def.bevelPx)
-            val dispersion = p.getFloat(GlassConfig.KEY_DISPERSION, def.dispersion)
-            val specular = p.getFloat(GlassConfig.KEY_SPECULAR, def.specular)
-            val tint = p.getFloat(GlassConfig.KEY_TINT, def.tint)
-
-            shader.setFloatUniform("u_lgParams", refraction, bevelPx, dispersion, specular)
-            shader.setFloatUniform("u_lgParams2", tint, if (enabled) 1.0f else 0.0f, 0.0f, 0.0f)
+            shader.setFloatUniform("u_lgParams", curRefraction, curBevel, curDispersion, curSpecular)
+            shader.setFloatUniform("u_lgParams2", curTint, if (curEnabled) 1.0f else 0.0f, 0.0f, 0.0f)
+            shaderVersions[shader] = ver
         } catch (_: IllegalArgumentException) {
-            // Shader instance was not patched with u_lgParams; ignore safely
+            // Shader instance was not patched with u_lgParams; mark synced so we don't retry
+            shaderVersions[shader] = ver
         } catch (_: Throwable) {
             // Never crash SystemUI
         }
