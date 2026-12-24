@@ -39,19 +39,13 @@ class MainActivity : AppCompatActivity() {
     // Hooked by LiquidGlassHook to return true when active in LSPosed
     fun isModuleActive(): Boolean = false
 
-    @SuppressLint("WorldReadableFiles")
-    private fun openWorldReadablePrefs(): SharedPreferences {
-        return try {
-            @Suppress("DEPRECATION")
-            getSharedPreferences(GlassConfig.PREFS_NAME, Context.MODE_WORLD_READABLE)
-        } catch (_: SecurityException) {
-            getSharedPreferences(GlassConfig.PREFS_NAME, Context.MODE_PRIVATE)
-        }
+    private fun openPrefs(): SharedPreferences {
+        return getSharedPreferences(GlassConfig.PREFS_NAME, Context.MODE_PRIVATE)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        prefs = openWorldReadablePrefs()
+        prefs = openPrefs()
 
         val dp = resources.displayMetrics.density
         fun Int.dp(): Int = (this * dp).toInt()
@@ -83,9 +77,9 @@ class MainActivity : AppCompatActivity() {
         val active = isModuleActive()
         statusBox.addView(TextView(this).apply {
             text = if (active) {
-                "● LSPosed 模块已激活（作用域：系统界面 / 系统桌面）"
+                "● LSPosed API 102 模块已激活（系统界面 / 系统桌面 / 负一屏）"
             } else {
-                "○ 未在 LSPosed 中激活：请先在 LSPosed 勾选「系统界面」和「系统桌面」并重启"
+                "○ 未在 LSPosed 中激活：请启用模块并重启系统界面和系统桌面"
             }
             textSize = 13f
             setPadding(0, 6.dp(), 0, 0)

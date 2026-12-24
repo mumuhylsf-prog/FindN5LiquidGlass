@@ -11,8 +11,8 @@ android {
         applicationId = "com.findn5.liquidglass"
         minSdk = 34
         targetSdk = 35
-        versionCode = 13
-        versionName = "1.0.12-findn5"
+        versionCode = 14
+        versionName = "1.0.13-findn5"
     }
 
     signingConfigs {
@@ -56,7 +56,7 @@ android {
 }
 
 dependencies {
-    compileOnly("de.robv.android.xposed:api:82")
+    compileOnly("io.github.libxposed:api:102.0.0")
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("com.google.android.material:material:1.12.0")

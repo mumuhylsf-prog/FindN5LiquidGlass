@@ -3,26 +3,11 @@
 
     <application
         android:allowBackup="false"
+        android:description="@string/module_desc"
         android:icon="@android:drawable/sym_def_app_icon"
         android:label="Find N5 液态玻璃"
         android:supportsRtl="true"
         android:theme="@style/Theme.Material3.DayNight.NoActionBar">
-
-        <meta-data
-            android:name="xposedmodule"
-            android:value="true" />
-        <meta-data
-            android:name="xposeddescription"
-            android:value="为 OPPO Find N5 ColorOS 流体云与流体玻璃注入真实光学弯曲折射与色散 (AGSL)" />
-        <meta-data
-            android:name="xposedminversion"
-            android:value="93" />
-        <meta-data
-            android:name="xposedsharedprefs"
-            android:value="true" />
-        <meta-data
-            android:name="xposedscope"
-            android:resource="@array/xposed_scope" />
 
         <activity
             android:name=".MainActivity"

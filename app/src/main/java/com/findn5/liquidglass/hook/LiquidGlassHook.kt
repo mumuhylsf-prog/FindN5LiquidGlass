@@ -7,27 +7,30 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.graphics.RuntimeShader
 import android.os.Build
+import android.util.Log
 import com.findn5.liquidglass.GlassConfig
-import de.robv.android.xposed.IXposedHookLoadPackage
-import de.robv.android.xposed.XC_MethodHook
-import de.robv.android.xposed.XSharedPreferences
-import de.robv.android.xposed.XposedBridge
-import de.robv.android.xposed.XposedHelpers
-import de.robv.android.xposed.callbacks.XC_LoadPackage
+import io.github.libxposed.api.XposedInterface
+import io.github.libxposed.api.XposedModule
+import io.github.libxposed.api.XposedModuleInterface
+import java.lang.reflect.Method
 import java.util.Collections
 import java.util.WeakHashMap
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
-class LiquidGlassHook : IXposedHookLoadPackage {
+class LiquidGlassHook : XposedModule() {
 
     companion object {
-        private const val TAG = "[FindN5LiquidGlass]"
+        private const val TAG = "FindN5LiquidGlass"
         private const val MODULE_PKG = "com.findn5.liquidglass"
-        private val TARGET_PKGS = setOf("com.android.systemui", "com.android.launcher")
+        private val TARGET_PKGS = setOf(
+            "com.android.systemui",
+            "com.android.launcher",
+            "com.coloros.assistantscreen"
+        )
 
-        // Exact anchor strings verified from OPPO Find N5 SystemUI.apk (classes.dex)
+        // Exact anchor strings verified from OPPO Find N5 SystemUI.apk & Launcher.apk
         private const val MAIN_SIGNATURE = "half4 main(float2 position) {"
         private const val RETURN_ANCHOR = "return outputCol"
 
@@ -88,9 +91,7 @@ float2 lgCalcNormal(float2 p, float2 b, float r) {
         half lgSat = mix(half(1.12), half(1.48), half(lgInvT));
         lgRef = mix(half3(lgBgLuma), lgRef, lgSat);
 
-        // Keep glass genuinely crystal-transparent!
-        // Because we run AFTER OPPO's doBlend/blendOptics/blendEdge, we bypass OPPO's milky whitewash & double-exposure.
-        // Only preserve vivid colored active tiles (e.g. blue/green/orange toggles) subtly; keep neutral cards pure glass.
+        // Keep glass genuinely crystal-transparent; subtly preserve vivid colored active tiles
         half3 lgOrig = outputCol.rgb;
         half lgOrigChroma = max(lgOrig.r, max(lgOrig.g, lgOrig.b)) - min(lgOrig.r, min(lgOrig.g, lgOrig.b));
         half lgColorKeep = smoothstep(half(0.14), half(0.42), lgOrigChroma) * half(0.42);
@@ -103,7 +104,6 @@ float2 lgCalcNormal(float2 p, float2 b, float r) {
         // Controlled glass tint (never blows out to solid white)
         half lgFinalLuma = dot(lgRef, half3(0.2126, 0.7152, 0.0722));
         half lgOverBright = smoothstep(half(0.60), half(0.92), lgFinalLuma);
-        // Gentle highlight roll-off so white text/icons on bright backgrounds stay readable
         lgRef *= mix(half(1.0), half(0.86), lgOverBright);
         half lgDarkFactor = clamp(half(1.0) - smoothstep(half(0.30), half(0.65), lgFinalLuma), half(0.0), half(1.0));
         lgRef = mix(lgRef, half3(0.90, 0.95, 1.0), half(u_lgParams2.x) * lgDarkFactor * half(0.28));
@@ -127,12 +127,9 @@ float2 lgCalcNormal(float2 p, float2 b, float r) {
 """
     }
 
-    private var prefs: XSharedPreferences? = null
-    @Volatile
-    private var lastReloadMs: Long = 0L
     private val validatedShaderCache = ConcurrentHashMap<Int, Boolean>()
 
-    // Live in-memory config updated instantly via broadcast (fallback to XSharedPreferences on cold start)
+    // Live in-memory config updated instantly via broadcast
     @Volatile private var curEnabled: Boolean = GlassConfig.PRESET_IOS26.enabled
     @Volatile private var curRefraction: Float = GlassConfig.PRESET_IOS26.refraction
     @Volatile private var curBevel: Float = GlassConfig.PRESET_IOS26.bevelPx
@@ -140,144 +137,60 @@ float2 lgCalcNormal(float2 p, float2 b, float r) {
     @Volatile private var curSpecular: Float = GlassConfig.PRESET_IOS26.specular
     @Volatile private var curTint: Float = GlassConfig.PRESET_IOS26.tint
     @Volatile private var curBlurScale: Float = GlassConfig.PRESET_IOS26.blurScale
-    @Volatile private var receivedBroadcast: Boolean = false
 
     private val configVersion = AtomicLong(1L)
     private val receiverRegistered = AtomicBoolean(false)
     private val shaderVersions = Collections.synchronizedMap(WeakHashMap<RuntimeShader, Long>())
 
-    private fun syncFromPrefsIfNeeded() {
-        if (receivedBroadcast) return
-        val now = System.currentTimeMillis()
-        if (now - lastReloadMs < 1000L && prefs != null) return
-        lastReloadMs = now
-        try {
-            val p = prefs ?: XSharedPreferences(MODULE_PKG, GlassConfig.PREFS_NAME).also { prefs = it }
-            if (p.hasFileChanged()) p.reload()
-            val def = GlassConfig.PRESET_IOS26
-            curEnabled = p.getBoolean(GlassConfig.KEY_ENABLED, def.enabled)
-            curRefraction = p.getFloat(GlassConfig.KEY_REFRACTION, def.refraction)
-            curBevel = p.getFloat(GlassConfig.KEY_BEVEL, def.bevelPx)
-            curDispersion = p.getFloat(GlassConfig.KEY_DISPERSION, def.dispersion)
-            curSpecular = p.getFloat(GlassConfig.KEY_SPECULAR, def.specular)
-            curTint = p.getFloat(GlassConfig.KEY_TINT, def.tint)
-            curBlurScale = p.getFloat(GlassConfig.KEY_BLUR_SCALE, def.blurScale)
-            configVersion.incrementAndGet()
+    private fun loadClassOrNull(cl: ClassLoader, name: String): Class<*>? {
+        return try {
+            cl.loadClass(name)
         } catch (_: Throwable) {
+            null
         }
     }
 
-    override fun handleLoadPackage(lpparam: XC_LoadPackage.LoadPackageParam) {
-        if (lpparam.packageName == MODULE_PKG) {
-            // Self-hook so MainActivity knows LSPosed module is active
-            XposedHelpers.findAndHookMethod(
-                "com.findn5.liquidglass.MainActivity",
-                lpparam.classLoader,
-                "isModuleActive",
-                object : XC_MethodHook() {
-                    override fun beforeHookedMethod(param: MethodHookParam) {
-                        param.result = true
-                    }
-                }
-            )
+    private fun safeHook(method: Method, block: (XposedInterface.Chain) -> Any?) {
+        try {
+            hook(method)
+                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                .intercept { chain -> block(chain) }
+        } catch (t: Throwable) {
+            Log.w(TAG, "Hook failed on ${method.declaringClass.simpleName}.${method.name}: ${t.message}")
+        }
+    }
+
+    override fun onPackageReady(param: XposedModuleInterface.PackageReadyParam) {
+        val pkg = param.packageName
+        val cl = param.classLoader
+
+        if (pkg == MODULE_PKG) {
+            val mainAct = loadClassOrNull(cl, "com.findn5.liquidglass.MainActivity") ?: return
+            try {
+                val m = mainAct.getDeclaredMethod("isModuleActive")
+                safeHook(m) { true }
+            } catch (_: Throwable) {
+            }
             return
         }
 
-        if (lpparam.packageName !in TARGET_PKGS) return
+        if (pkg !in TARGET_PKGS) return
 
-        syncFromPrefsIfNeeded()
+        Log.i(TAG, "Loading FindN5LiquidGlass (API 102) in $pkg")
         hookLiveConfigReceiver()
-        hookPreBlurRadius(lpparam.classLoader)
-        hookShaderBuilder(lpparam.classLoader)
-        hookDrawableShaderUniforms(lpparam.classLoader)
-    }
-
-    private fun hookPreBlurRadius(classLoader: ClassLoader) {
-        // NOTE: Do NOT hook BlurDrawableManager.blurBuffers(List, float[]) because that FloatArray
-        // packs non-radius parameters (dimensions/flags/types) and scaling it crashes SystemUI.
-        // Only hook strictly-typed integer radius APIs with full try/catch guards.
-
-        // 1. Scale BlurConfig.getBlurRadius() (single-point read hook, no set/get loop)
-        XposedHelpers.findClassIfExists("com.oplusos.systemui.common.blurability.BlurConfig", classLoader)?.let { clazz ->
-            try {
-                XposedHelpers.findAndHookMethod(clazz, "getBlurRadius", object : XC_MethodHook() {
-                    override fun afterHookedMethod(param: MethodHookParam) {
-                        try {
-                            if (!curEnabled || curBlurScale >= 0.99f) return
-                            val r = param.result as? Int ?: return
-                            if (r > 4) {
-                                param.result = maxOf(4, (r * curBlurScale).toInt())
-                            }
-                        } catch (_: Throwable) {
-                        }
-                    }
-                })
-                XposedBridge.log("$TAG Hooked BlurConfig.getBlurRadius safely")
-            } catch (t: Throwable) {
-                XposedBridge.log("$TAG Failed to hook BlurConfig.getBlurRadius: ${t.message}")
-            }
-        }
-
-        // 2. Scale Android framework BackgroundBlurDrawable.setBlurRadius(int) (shade backdrop blur)
-        XposedHelpers.findClassIfExists("com.android.internal.graphics.drawable.BackgroundBlurDrawable", classLoader)?.let { clazz ->
-            try {
-                XposedHelpers.findAndHookMethod(clazz, "setBlurRadius", Int::class.javaPrimitiveType, object : XC_MethodHook() {
-                    override fun beforeHookedMethod(param: MethodHookParam) {
-                        try {
-                            if (!curEnabled || curBlurScale >= 0.99f) return
-                            val r = param.args.firstOrNull() as? Int ?: return
-                            if (r > 0) {
-                                param.args[0] = if (curBlurScale <= 0.01f) 0 else maxOf(1, (r * curBlurScale).toInt())
-                            }
-                        } catch (_: Throwable) {
-                        }
-                    }
-                })
-                XposedBridge.log("$TAG Hooked BackgroundBlurDrawable.setBlurRadius safely")
-            } catch (t: Throwable) {
-                XposedBridge.log("$TAG Failed to hook BackgroundBlurDrawable: ${t.message}")
-            }
-        }
-
-        // 3. Scale or disable fullscreen shade pull-down blur (AOSP + OPPO Motion BlurUtils.applyBlur)
-        val applyBlurHook = object : XC_MethodHook() {
-            override fun beforeHookedMethod(param: MethodHookParam) {
-                try {
-                    if (!curEnabled || curBlurScale >= 0.99f) return
-                    // Signature: applyBlur(ViewRootImpl, int radius, ...)
-                    val r = param.args.getOrNull(1) as? Int ?: return
-                    if (r > 0) {
-                        param.args[1] = if (curBlurScale <= 0.01f) 0 else maxOf(1, (r * curBlurScale).toInt())
-                    }
-                } catch (_: Throwable) {
-                }
-            }
-        }
-        val blurUtilsClasses = listOf(
-            "com.android.systemui.statusbar.BlurUtils",
-            "com.oplusos.systemui.common.blurability.motion.BlurUtils"
-        )
-        for (clsName in blurUtilsClasses) {
-            XposedHelpers.findClassIfExists(clsName, classLoader)?.let { clazz ->
-                try {
-                    XposedBridge.hookAllMethods(clazz, "applyBlur", applyBlurHook)
-                    XposedBridge.log("$TAG Hooked $clsName.applyBlur safely")
-                } catch (t: Throwable) {
-                    XposedBridge.log("$TAG Failed to hook $clsName.applyBlur: ${t.message}")
-                }
-            }
-        }
+        hookSafeBlurRadius(cl)
+        hookShaderBuilder(cl)
+        hookDrawableShaderUniforms(cl)
     }
 
     private fun hookLiveConfigReceiver() {
         try {
-            XposedHelpers.findAndHookMethod(
-                Application::class.java,
-                "onCreate",
-                object : XC_MethodHook() {
-                    override fun afterHookedMethod(param: MethodHookParam) {
-                        if (!receiverRegistered.compareAndSet(false, true)) return
-                        val app = param.thisObject as? Application ?: return
+            val onCreate = Application::class.java.getDeclaredMethod("onCreate")
+            safeHook(onCreate) { chain ->
+                val res = chain.proceed()
+                if (receiverRegistered.compareAndSet(false, true)) {
+                    val app = chain.thisObject as? Application
+                    if (app != null) {
                         val filter = IntentFilter(GlassConfig.ACTION_UPDATE_CONFIG)
                         val receiver = object : BroadcastReceiver() {
                             override fun onReceive(context: Context?, intent: Intent?) {
@@ -290,9 +203,7 @@ float2 lgCalcNormal(float2 p, float2 b, float r) {
                                 curSpecular = intent.getFloatExtra(GlassConfig.KEY_SPECULAR, def.specular)
                                 curTint = intent.getFloatExtra(GlassConfig.KEY_TINT, def.tint)
                                 curBlurScale = intent.getFloatExtra(GlassConfig.KEY_BLUR_SCALE, def.blurScale)
-                                receivedBroadcast = true
                                 val newVer = configVersion.incrementAndGet()
-                                // Immediately refresh every tracked live RuntimeShader
                                 val snapshot = synchronized(shaderVersions) { shaderVersions.keys.toList() }
                                 for (sh in snapshot) {
                                     pushLiquidGlassUniforms(sh, newVer)
@@ -305,124 +216,200 @@ float2 lgCalcNormal(float2 p, float2 b, float r) {
                             @Suppress("DEPRECATION")
                             app.registerReceiver(receiver, filter)
                         }
-                        XposedBridge.log("$TAG Live config receiver registered in ${app.packageName}")
+                        Log.i(TAG, "Live config receiver registered in ${app.packageName}")
                     }
                 }
-            )
+                res
+            }
         } catch (t: Throwable) {
-            XposedBridge.log("$TAG Failed to register live config receiver: ${t.message}")
+            Log.w(TAG, "Failed to hook Application.onCreate: ${t.message}")
+        }
+    }
+
+    private fun hookSafeBlurRadius(classLoader: ClassLoader) {
+        // 1. BlurConfig.getBlurRadius()
+        loadClassOrNull(classLoader, "com.oplusos.systemui.common.blurability.BlurConfig")?.let { clazz ->
+            try {
+                val m = clazz.getDeclaredMethod("getBlurRadius")
+                safeHook(m) { chain ->
+                    val res = chain.proceed()
+                    if (curEnabled && curBlurScale < 0.99f && res is Int && res > 4) {
+                        maxOf(4, (res * curBlurScale).toInt())
+                    } else {
+                        res
+                    }
+                }
+            } catch (_: Throwable) {
+            }
+        }
+
+        // 2. BackgroundBlurDrawable.setBlurRadius(int) (dialog backdrop blur)
+        loadClassOrNull(classLoader, "com.android.internal.graphics.drawable.BackgroundBlurDrawable")?.let { clazz ->
+            try {
+                val m = clazz.getDeclaredMethod("setBlurRadius", Int::class.javaPrimitiveType)
+                safeHook(m) { chain ->
+                    if (curEnabled && curBlurScale < 0.99f) {
+                        val r = chain.getArg(0) as? Int
+                        if (r != null && r > 0) {
+                            val newR = if (curBlurScale <= 0.01f) 0 else maxOf(1, (r * curBlurScale).toInt())
+                            return@safeHook chain.proceed(arrayOf(newR))
+                        }
+                    }
+                    chain.proceed()
+                }
+            } catch (_: Throwable) {
+            }
+        }
+
+        // 3. SystemUI & OPPO Motion BlurUtils.applyBlur(ViewRootImpl, int radius, ...)
+        val blurUtilsClasses = listOf(
+            "com.android.systemui.statusbar.BlurUtils",
+            "com.oplusos.systemui.common.blurability.motion.BlurUtils"
+        )
+        for (clsName in blurUtilsClasses) {
+            loadClassOrNull(classLoader, clsName)?.let { clazz ->
+                for (m in clazz.declaredMethods) {
+                    if (m.name == "applyBlur" && m.parameterTypes.size >= 2 && m.parameterTypes[1] == Int::class.javaPrimitiveType) {
+                        safeHook(m) { chain ->
+                            if (curEnabled && curBlurScale < 0.99f) {
+                                val r = chain.getArg(1) as? Int
+                                if (r != null && r > 0) {
+                                    val args = chain.args.toTypedArray()
+                                    args[1] = if (curBlurScale <= 0.01f) 0 else maxOf(1, (r * curBlurScale).toInt())
+                                    return@safeHook chain.proceed(args)
+                                }
+                            }
+                            chain.proceed()
+                        }
+                    }
+                }
+            }
         }
     }
 
     private fun hookShaderBuilder(classLoader: ClassLoader) {
-        val builderHook = object : XC_MethodHook() {
-            override fun afterHookedMethod(param: MethodHookParam) {
-                val sb = param.args.firstOrNull() as? StringBuilder ?: return
-                val original = sb.toString()
-
-                // Only patch shaders that contain ALL required OPPO live-blur symbols
-                if (!original.contains("uniBDFBitmap") ||
-                    !original.contains("uMatrix") ||
-                    !original.contains("uMatrixParams") ||
-                    !original.contains("matrixScale") ||
-                    !original.contains("matrixTrans") ||
-                    !original.contains("rectData") ||
-                    !original.contains(MAIN_SIGNATURE) ||
-                    !original.contains(RETURN_ANCHOR) ||
-                    original.contains("u_lgParams")
-                ) {
-                    return
-                }
-
-                val mainIdx = original.indexOf(MAIN_SIGNATURE)
-                val returnIdx = original.lastIndexOf(RETURN_ANCHOR)
-                if (mainIdx < 0 || returnIdx <= mainIdx) return
-
-                val patched = buildString(original.length + 2400) {
-                    append(original, 0, mainIdx)
-                    append(AGSL_HEADER_AND_HELPERS)
-                    append('\n')
-                    append(original, mainIdx, returnIdx)
-                    append('\n')
-                    append(AGSL_REFRACT_BODY)
-                    append('\n')
-                    append(original, returnIdx, original.length)
-                }
-
-                // Pre-validate AGSL compilation (cached by hash) so no card ever fails to render
-                val key = patched.hashCode()
-                val isValid = validatedShaderCache.getOrPut(key) {
-                    try {
-                        RuntimeShader(patched)
-                        true
-                    } catch (e: Throwable) {
-                        XposedBridge.log("$TAG Skip incompatible shader variant: ${e.message}")
-                        false
-                    }
-                }
-                if (!isValid) return
-
-                sb.setLength(0)
-                sb.append(patched)
-            }
-        }
-
-        // SystemUI (unobfuscated) + ColorOS 17 Launcher (R8-obfuscated to com.oplus.posteffect.agsl.a.a)
         val candidates = listOf(
             "com.oplus.posteffect.agsl.BlurDrawableShaderBaseStringKt" to "buildShaderString",
             "com.oplus.posteffect.agsl.a" to "a"
         )
         for ((clsName, methodName) in candidates) {
-            val clazz = XposedHelpers.findClassIfExists(clsName, classLoader) ?: continue
-            XposedBridge.hookAllMethods(clazz, methodName, builderHook)
-            XposedBridge.log("$TAG Hooked shader builder: $clsName.$methodName")
+            val clazz = loadClassOrNull(classLoader, clsName) ?: continue
+            for (m in clazz.declaredMethods) {
+                if (m.name != methodName) continue
+                if (m.parameterTypes.firstOrNull() != StringBuilder::class.java) continue
+                safeHook(m) { chain ->
+                    val res = chain.proceed()
+                    try {
+                        val sb = chain.getArg(0) as? StringBuilder
+                        if (sb != null) patchShaderStringBuilder(sb)
+                    } catch (_: Throwable) {
+                    }
+                    res
+                }
+                Log.i(TAG, "Hooked shader builder: $clsName.$methodName")
+            }
         }
     }
 
-    private fun hookDrawableShaderUniforms(classLoader: ClassLoader) {
-        val onArgShader = object : XC_MethodHook() {
-            override fun afterHookedMethod(param: MethodHookParam) {
-                val shader = param.args.firstOrNull() as? RuntimeShader ?: return
-                syncFromPrefsIfNeeded()
-                pushLiquidGlassUniforms(shader, configVersion.get())
-            }
-        }
-        val onResultShader = object : XC_MethodHook() {
-            override fun afterHookedMethod(param: MethodHookParam) {
-                val shader = param.result as? RuntimeShader ?: return
-                val ver = configVersion.get()
-                if (shaderVersions[shader] != ver) {
-                    pushLiquidGlassUniforms(shader, ver)
-                }
-            }
+    private fun patchShaderStringBuilder(sb: StringBuilder) {
+        val original = sb.toString()
+        if (!original.contains("uniBDFBitmap") ||
+            !original.contains("uMatrix") ||
+            !original.contains("uMatrixParams") ||
+            !original.contains("matrixScale") ||
+            !original.contains("matrixTrans") ||
+            !original.contains("rectData") ||
+            !original.contains(MAIN_SIGNATURE) ||
+            !original.contains(RETURN_ANCHOR) ||
+            original.contains("u_lgParams")
+        ) {
+            return
         }
 
-        // 1. SystemUI DrawableShader (unobfuscated)
-        XposedHelpers.findClassIfExists("com.oplus.posteffect.agsl.DrawableShader", classLoader)?.let { clazz ->
+        val mainIdx = original.indexOf(MAIN_SIGNATURE)
+        val returnIdx = original.lastIndexOf(RETURN_ANCHOR)
+        if (mainIdx < 0 || returnIdx <= mainIdx) return
+
+        val patched = buildString(original.length + 2400) {
+            append(original, 0, mainIdx)
+            append(AGSL_HEADER_AND_HELPERS)
+            append('\n')
+            append(original, mainIdx, returnIdx)
+            append('\n')
+            append(AGSL_REFRACT_BODY)
+            append('\n')
+            append(original, returnIdx, original.length)
+        }
+
+        val key = patched.hashCode()
+        val isValid = validatedShaderCache.getOrPut(key) {
             try {
-                XposedHelpers.findAndHookMethod(clazz, "setBaseUniform", RuntimeShader::class.java, onArgShader)
-                XposedBridge.hookAllMethods(clazz, "getShaderDirect", onResultShader)
-                XposedBridge.hookAllMethods(clazz, "getShaderOrNull", onResultShader)
-                XposedBridge.log("$TAG Hooked SystemUI DrawableShader uniforms & live refresh")
-            } catch (t: Throwable) {
-                XposedBridge.log("$TAG Failed to hook SystemUI DrawableShader: ${t.message}")
+                RuntimeShader(patched)
+                true
+            } catch (e: Throwable) {
+                Log.w(TAG, "Skip incompatible shader variant: ${e.message}")
+                false
             }
+        }
+        if (!isValid) return
+
+        sb.setLength(0)
+        sb.append(patched)
+    }
+
+    private fun hookDrawableShaderUniforms(classLoader: ClassLoader) {
+        // 1. SystemUI DrawableShader (unobfuscated)
+        loadClassOrNull(classLoader, "com.oplus.posteffect.agsl.DrawableShader")?.let { clazz ->
+            for (m in clazz.declaredMethods) {
+                if (m.name == "setBaseUniform" && m.parameterTypes.firstOrNull() == RuntimeShader::class.java) {
+                    safeHook(m) { chain ->
+                        val res = chain.proceed()
+                        (chain.getArg(0) as? RuntimeShader)?.let {
+                            pushLiquidGlassUniforms(it, configVersion.get())
+                        }
+                        res
+                    }
+                } else if ((m.name == "getShaderDirect" || m.name == "getShaderOrNull") && m.returnType == RuntimeShader::class.java) {
+                    safeHook(m) { chain ->
+                        val res = chain.proceed()
+                        (res as? RuntimeShader)?.let { sh ->
+                            val ver = configVersion.get()
+                            if (shaderVersions[sh] != ver) {
+                                pushLiquidGlassUniforms(sh, ver)
+                            }
+                        }
+                        res
+                    }
+                }
+            }
+            Log.i(TAG, "Hooked SystemUI DrawableShader uniforms")
         }
 
         // 2. ColorOS 17 Launcher DrawableShader (R8-obfuscated to com.oplus.posteffect.agsl.b)
-        XposedHelpers.findClassIfExists("com.oplus.posteffect.agsl.b", classLoader)?.let { clazz ->
-            try {
-                for (m in clazz.declaredMethods) {
-                    if (m.parameterTypes.firstOrNull() == RuntimeShader::class.java) {
-                        XposedBridge.hookMethod(m, onArgShader)
-                    } else if (m.returnType == RuntimeShader::class.java) {
-                        XposedBridge.hookMethod(m, onResultShader)
+        loadClassOrNull(classLoader, "com.oplus.posteffect.agsl.b")?.let { clazz ->
+            for (m in clazz.declaredMethods) {
+                if (m.parameterTypes.firstOrNull() == RuntimeShader::class.java) {
+                    safeHook(m) { chain ->
+                        val res = chain.proceed()
+                        (chain.getArg(0) as? RuntimeShader)?.let {
+                            pushLiquidGlassUniforms(it, configVersion.get())
+                        }
+                        res
+                    }
+                } else if (m.returnType == RuntimeShader::class.java) {
+                    safeHook(m) { chain ->
+                        val res = chain.proceed()
+                        (res as? RuntimeShader)?.let { sh ->
+                            val ver = configVersion.get()
+                            if (shaderVersions[sh] != ver) {
+                                pushLiquidGlassUniforms(sh, ver)
+                            }
+                        }
+                        res
                     }
                 }
-                XposedBridge.log("$TAG Hooked Launcher agsl.b uniforms & live refresh")
-            } catch (t: Throwable) {
-                XposedBridge.log("$TAG Failed to hook Launcher agsl.b: ${t.message}")
             }
+            Log.i(TAG, "Hooked Launcher agsl.b uniforms")
         }
     }
 
@@ -432,10 +419,8 @@ float2 lgCalcNormal(float2 p, float2 b, float r) {
             shader.setFloatUniform("u_lgParams2", curTint, if (curEnabled) 1.0f else 0.0f, 0.0f, 0.0f)
             shaderVersions[shader] = ver
         } catch (_: IllegalArgumentException) {
-            // Shader instance was not patched with u_lgParams; mark synced so we don't retry
             shaderVersions[shader] = ver
         } catch (_: Throwable) {
-            // Never crash SystemUI
         }
     }
 }
