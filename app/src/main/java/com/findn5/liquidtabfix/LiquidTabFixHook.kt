@@ -55,8 +55,8 @@ class LiquidTabFixHook : XposedModule() {
         private const val TAG_HIDDEN_BY_FIX = 0x5F17A801
         private const val TAG_SINGLE_ROW_GLASS = 0x5F17A803
 
-        // Transparent crystal-rim AGSL overlay for Bilibili User 999 unfolded single-row top bar
-        // Keeps the center crystal clear so Compose text/icons remain 100% crisp & clickable
+        // High-contrast crystal-rim AGSL overlay for Bilibili User 999 unfolded single-row top bar
+        // Clearly visible on both pure-white light mode and dark mode without blocking clicks or text
         private const val SINGLE_ROW_GLASS_AGSL = """
             uniform float2 uSize;
             uniform float uRadius;
@@ -71,34 +71,47 @@ class LiquidTabFixHook : XposedModule() {
                 float2 halfSize = max(uSize * 0.5, float2(1.0));
                 float r = min(uRadius, min(halfSize.x, halfSize.y));
                 float2 p = fragCoord - halfSize;
-                float d = sdRoundedBox(p, halfSize - float2(1.5), r);
-                if (d > 1.0) return half4(0.0);
+                float d = sdRoundedBox(p, halfSize - float2(4.0), r);
 
-                float edge = max(-d, 0.0);
-                float aa = smoothstep(1.0, -0.5, d);
+                // Soft outer drop shadow so the glass capsule visibly floats on pure white backgrounds
+                if (d > 0.0) {
+                    float shadow = exp(-d * 0.55) * mix(0.22, 0.40, uDark);
+                    return half4(half3(0.08, 0.12, 0.20) * half(shadow), half(shadow));
+                }
 
+                float edge = -d;
                 float2 n = normalize(p / max(halfSize, float2(1.0)) + float2(0.0001));
-                float2 lightDir = normalize(float2(-0.58, -0.81));
+                float2 lightDir = normalize(float2(-0.55, -0.83));
                 float spec1 = max(dot(n, lightDir), 0.0);
                 float spec2 = max(dot(n, -lightDir), 0.0);
 
-                // Crisp liquid-glass optical bevel rim + soft inner specular sheen
-                float outerRim = smoothstep(4.2, 0.0, edge);
-                float innerBevel = smoothstep(18.0, 2.5, edge) * smoothstep(0.0, 4.0, edge);
-                float topGloss = pow(clamp(1.0 - fragCoord.y / max(uSize.y, 1.0), 0.0, 1.0), 2.8) * mix(0.14, 0.09, uDark);
+                // 1) Crisp dark-tinted glass edge definition (1.8px) for light-mode contrast
+                float borderLine = smoothstep(2.6, 0.0, edge);
+                // 2) Wide convex liquid-glass bevel band (22px inward)
+                float bevelBand = smoothstep(24.0, 2.0, edge) * smoothstep(0.0, 3.5, edge);
+                // 3) Top specular glass reflection band
+                float vNorm = clamp(fragCoord.y / max(uSize.y, 1.0), 0.0, 1.0);
+                float topGloss = smoothstep(0.42, 0.0, vNorm) * mix(0.16, 0.12, uDark);
 
-                // Subtle cyan-to-rose prismatic dispersion along the glass rim
-                half3 prism = mix(half3(0.72, 0.94, 1.00), half3(1.00, 0.82, 0.96), half(spec2));
-                half3 tint = mix(half3(0.95, 0.98, 1.00), half3(0.85, 0.92, 1.00), half(uDark));
+                // Prismatic chromatic rim: vivid cool ice-blue (top-left) to soft rose-violet (bottom-right)
+                half3 lightPrism = mix(half3(0.45, 0.78, 1.00), half3(0.95, 0.62, 0.90), half(spec2));
+                half3 darkPrism  = mix(half3(0.68, 0.92, 1.00), half3(1.00, 0.78, 0.96), half(spec2));
+                half3 prism = mix(lightPrism, darkPrism, half(uDark));
 
-                float rimStr = outerRim * (0.42 + 0.58 * pow(spec1, 1.6) + 0.38 * pow(spec2, 2.0));
-                float bevelStr = innerBevel * mix(0.16, 0.13, uDark);
+                // Subtle cool glass body veil (light enough to keep text crisp, strong enough to read as glass)
+                half3 bodyTint = mix(half3(0.84, 0.91, 0.99), half3(0.22, 0.30, 0.42), half(uDark));
+                float bodyAlpha = mix(0.14, 0.16, uDark) + topGloss;
 
-                // Very light center veil so native single-row top bar stays bright & readable
-                float centerAlpha = mix(0.06, 0.08, uDark) + topGloss;
-                float alpha = clamp((centerAlpha + rimStr * 0.62 + bevelStr * 0.45) * aa, 0.0, 0.78);
-                half3 rgb = mix(tint, prism, half(clamp(rimStr + bevelStr, 0.0, 1.0)));
-                return half4(rgb * half(alpha), half(alpha));
+                // Outer edge contrast stroke (subtle steel-blue in light mode, crisp bright white in dark mode)
+                half3 strokeRgb = mix(half3(0.55, 0.66, 0.80), half3(0.92, 0.96, 1.00), half(uDark));
+                float strokeAlpha = borderLine * mix(0.52, 0.65, uDark);
+
+                float bevelAlpha = bevelBand * (0.28 + 0.45 * pow(spec1, 1.5) + 0.35 * pow(spec2, 1.8));
+                float totalAlpha = clamp(bodyAlpha + bevelAlpha * 0.55 + strokeAlpha, 0.0, 0.78);
+
+                half3 rgb = mix(bodyTint, prism, half(clamp(bevelAlpha * 1.1, 0.0, 1.0)));
+                rgb = mix(rgb, strokeRgb, half(borderLine * 0.7));
+                return half4(rgb * half(totalAlpha), half(totalAlpha));
             }
         """
     }
@@ -174,7 +187,7 @@ class LiquidTabFixHook : XposedModule() {
                     res
                 }
 
-            logInfo("Loaded v1.0.8 for $pkg (userId=$userId)")
+            logInfo("Loaded v1.0.9 for $pkg (userId=$userId)")
         } catch (t: Throwable) {
             logInfo("Failed to hook $pkg: ${t.message}")
         }
@@ -214,22 +227,33 @@ class LiquidTabFixHook : XposedModule() {
         }
     }
 
-    private fun findAmapNativeTabWidth(root: View): Int {
-        val tabBar = findFirstByClassName(root, AMAP_TAB_BAR_CLASS) ?: return 0
-        if (tabBar.width <= 0) return 0
-        // If LiteTabBar is full screen on unfolded (2248px), check its inner container child width (e.g. 978px)
+    private data class AmapTabRect(val left: Int, val width: Int)
+
+    private fun findAmapNativeTabRect(root: View): AmapTabRect? {
+        val tabBar = findFirstByClassName(root, AMAP_TAB_BAR_CLASS) ?: return null
+        if (tabBar.width <= 0) return null
+        val rootLoc = IntArray(2)
+        val childLoc = IntArray(2)
+        root.getLocationInWindow(rootLoc)
+
         if (tabBar is ViewGroup && tabBar.childCount > 0) {
-            var bestChildW = 0
+            var bestView: View? = null
             for (i in 0 until tabBar.childCount) {
                 val c = tabBar.getChildAt(i)
-                if (c != null && c.width in 400..1200 && c.width > bestChildW) {
-                    bestChildW = c.width
+                if (c != null && c.width in 400..1200 && (bestView == null || c.width > bestView.width)) {
+                    bestView = c
                 }
             }
-            if (bestChildW > 0) return bestChildW
+            if (bestView != null) {
+                bestView.getLocationInWindow(childLoc)
+                return AmapTabRect((childLoc[0] - rootLoc[0]).coerceAtLeast(0), bestView.width)
+            }
         }
-        return tabBar.width
+        tabBar.getLocationInWindow(childLoc)
+        return AmapTabRect((childLoc[0] - rootLoc[0]).coerceAtLeast(0), tabBar.width)
     }
+
+    private fun findAmapNativeTabWidth(root: View): Int = findAmapNativeTabRect(root)?.width ?: 0
 
     private fun attachFoldResizeWatcher(activity: Activity, pkg: String) {
         val decor = activity.window?.decorView ?: return
@@ -276,9 +300,17 @@ class LiquidTabFixHook : XposedModule() {
 
         val density = decor.resources.displayMetrics.density
         val sidePad = (14f * density).toInt()
-        val nativeTabW = findAmapNativeTabWidth(decor)
-        val maxAllowedW = if (nativeTabW > 300) {
-            minOf(nativeTabW, (decorW - sidePad * 2).coerceAtLeast(240))
+        val nativeRect = findAmapNativeTabRect(decor)
+        val isUnfolded = decorW >= 1600
+
+        // Keep native LiteTabBar invisible (alpha=0) so its corners never clip/peek behind glass pill
+        val tabBar = findFirstByClassName(decor, AMAP_TAB_BAR_CLASS)
+        if (tabBar != null && tabBar.alpha > 0.01f) {
+            tabBar.alpha = 0f
+        }
+
+        val targetW = if (nativeRect != null && nativeRect.width > 300) {
+            minOf(nativeRect.width, (decorW - sidePad * 2).coerceAtLeast(240))
         } else {
             (decorW - sidePad * 2).coerceAtLeast(240)
         }
@@ -286,16 +318,40 @@ class LiquidTabFixHook : XposedModule() {
         visitAllByClassName(decor, GLASS_HOST_CLASS) { host ->
             if (host.top < decorH / 2 && host.bottom < decorH / 2) return@visitAllByClassName
             val lp = host.layoutParams ?: return@visitAllByClassName
-            if (lp.width > maxAllowedW + 24 || host.width > maxAllowedW + 24 || host.left < 0 || host.right > decorW) {
-                lp.width = maxAllowedW
-                if (lp is FrameLayout.LayoutParams) {
-                    lp.gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-                    lp.leftMargin = 0
-                    lp.rightMargin = 0
+
+            if (isUnfolded && nativeRect != null && nativeRect.width < decorW - 200) {
+                // Unfolded Amap: align strictly with native left-side pill (do NOT center!)
+                val desiredLeft = nativeRect.left.coerceIn(0, (decorW - targetW).coerceAtLeast(0))
+                val needFix = (lp.width != targetW) ||
+                    (lp is FrameLayout.LayoutParams && (lp.gravity != (Gravity.BOTTOM or Gravity.START) || lp.leftMargin != desiredLeft))
+                if (needFix) {
+                    lp.width = targetW
+                    if (lp is FrameLayout.LayoutParams) {
+                        lp.gravity = Gravity.BOTTOM or Gravity.START
+                        lp.leftMargin = desiredLeft
+                        lp.rightMargin = 0
+                    } else if (lp is ViewGroup.MarginLayoutParams) {
+                        lp.leftMargin = desiredLeft
+                        lp.rightMargin = 0
+                    }
+                    host.layoutParams = lp
+                    if (host.translationX != 0f) host.translationX = 0f
+                    host.requestLayout()
                 }
-                host.layoutParams = lp
-                if (host.translationX != 0f) host.translationX = 0f
-                host.requestLayout()
+            } else {
+                // Folded outer screen: fit cleanly inside outer screen width without clipping
+                val needFix = (lp.width > targetW + 12) || (host.width > targetW + 12) || (host.left < 0) || (host.right > decorW)
+                if (needFix) {
+                    lp.width = targetW
+                    if (lp is FrameLayout.LayoutParams) {
+                        lp.gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+                        lp.leftMargin = 0
+                        lp.rightMargin = 0
+                    }
+                    host.layoutParams = lp
+                    if (host.translationX != 0f) host.translationX = 0f
+                    host.requestLayout()
+                }
             }
         }
     }
@@ -436,12 +492,13 @@ class LiquidTabFixHook : XposedModule() {
                         existing.updateTheme(isDark)
                     } else {
                         bar.foreground = SingleRowGlassForegroundDrawable(
-                            cornerRadiusPx = 22f * density,
-                            insetHPx = 10f * density,
+                            cornerRadiusPx = 26f * density,
+                            insetHPx = 12f * density,
                             insetVPx = 4f * density,
                             isDark = isDark
                         )
                         bar.setTag(TAG_SINGLE_ROW_GLASS, true)
+                        logInfo("Applied unfolded single-row AGSL liquid glass to ${bar.javaClass.simpleName} (${bar.width}x${bar.height})")
                     }
                 }
             }
