@@ -226,8 +226,8 @@ float2 lgCalcNormal(float2 p, float2 b, float r) {
                         try {
                             if (!curEnabled || curBlurScale >= 0.99f) return
                             val r = param.args.firstOrNull() as? Int ?: return
-                            if (r > 4) {
-                                param.args[0] = maxOf(4, (r * curBlurScale).toInt())
+                            if (r > 0) {
+                                param.args[0] = if (curBlurScale <= 0.01f) 0 else maxOf(1, (r * curBlurScale).toInt())
                             }
                         } catch (_: Throwable) {
                         }
@@ -236,6 +236,35 @@ float2 lgCalcNormal(float2 p, float2 b, float r) {
                 XposedBridge.log("$TAG Hooked BackgroundBlurDrawable.setBlurRadius safely")
             } catch (t: Throwable) {
                 XposedBridge.log("$TAG Failed to hook BackgroundBlurDrawable: ${t.message}")
+            }
+        }
+
+        // 3. Scale or disable fullscreen shade pull-down blur (AOSP + OPPO Motion BlurUtils.applyBlur)
+        val applyBlurHook = object : XC_MethodHook() {
+            override fun beforeHookedMethod(param: MethodHookParam) {
+                try {
+                    if (!curEnabled || curBlurScale >= 0.99f) return
+                    // Signature: applyBlur(ViewRootImpl, int radius, ...)
+                    val r = param.args.getOrNull(1) as? Int ?: return
+                    if (r > 0) {
+                        param.args[1] = if (curBlurScale <= 0.01f) 0 else maxOf(1, (r * curBlurScale).toInt())
+                    }
+                } catch (_: Throwable) {
+                }
+            }
+        }
+        val blurUtilsClasses = listOf(
+            "com.android.systemui.statusbar.BlurUtils",
+            "com.oplusos.systemui.common.blurability.motion.BlurUtils"
+        )
+        for (clsName in blurUtilsClasses) {
+            XposedHelpers.findClassIfExists(clsName, classLoader)?.let { clazz ->
+                try {
+                    XposedBridge.hookAllMethods(clazz, "applyBlur", applyBlurHook)
+                    XposedBridge.log("$TAG Hooked $clsName.applyBlur safely")
+                } catch (t: Throwable) {
+                    XposedBridge.log("$TAG Failed to hook $clsName.applyBlur: ${t.message}")
+                }
             }
         }
     }

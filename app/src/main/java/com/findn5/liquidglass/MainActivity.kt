@@ -210,7 +210,7 @@ class MainActivity : AppCompatActivity() {
             saveCustom { putFloat(GlassConfig.KEY_TINT, v) }
         }.also { sliderTint = it.first; tvTint = it.second }
 
-        addSliderRow("系统预模糊比例 (越小越清澈透明)", 0.05f, 1.0f, 0.01f) { v ->
+        addSliderRow("下拉背景模糊比例 (0% = 完全禁用)", 0.0f, 1.0f, 0.01f) { v ->
             saveCustom { putFloat(GlassConfig.KEY_BLUR_SCALE, v) }
         }.also { sliderBlurScale = it.first; tvBlurScale = it.second }
 
@@ -299,14 +299,14 @@ class MainActivity : AppCompatActivity() {
         sliderDispersion.value = dispersion.coerceIn(0f, 0.8f)
         sliderSpecular.value = specular.coerceIn(0f, 1.4f)
         sliderTint.value = tint.coerceIn(0f, 0.5f)
-        sliderBlurScale.value = blurScale.coerceIn(0.05f, 1.0f)
+        sliderBlurScale.value = blurScale.coerceIn(0.0f, 1.0f)
 
         tvRefraction.text = String.format(Locale.US, "%.2f", refraction)
         tvBevel.text = String.format(Locale.US, "%.0f px", bevel)
         tvDispersion.text = String.format(Locale.US, "%.2f", dispersion)
         tvSpecular.text = String.format(Locale.US, "%.2f", specular)
         tvTint.text = String.format(Locale.US, "%.2f", tint)
-        tvBlurScale.text = String.format(Locale.US, "%d%%", (blurScale * 100).toInt())
+        tvBlurScale.text = if (blurScale <= 0.01f) "0% (禁用)" else String.format(Locale.US, "%d%%", (blurScale * 100).toInt())
         updatingUi = false
     }
 }
