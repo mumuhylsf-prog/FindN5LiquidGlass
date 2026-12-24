@@ -267,27 +267,6 @@ float2 lgCalcNormal(float2 p, float2 b, float r) {
                 }
             }
         }
-
-        // 4. Scale or disable SurfaceControl.Transaction.setBackgroundBlurRadius (Find N5 large-screen QS/shade backdrop)
-        XposedHelpers.findClassIfExists("android.view.SurfaceControl\$Transaction", classLoader)?.let { clazz ->
-            try {
-                XposedBridge.hookAllMethods(clazz, "setBackgroundBlurRadius", object : XC_MethodHook() {
-                    override fun beforeHookedMethod(param: MethodHookParam) {
-                        try {
-                            if (!curEnabled || curBlurScale >= 0.99f) return
-                            val r = param.args.getOrNull(1) as? Int ?: return
-                            if (r > 0) {
-                                param.args[1] = if (curBlurScale <= 0.01f) 0 else maxOf(1, (r * curBlurScale).toInt())
-                            }
-                        } catch (_: Throwable) {
-                        }
-                    }
-                })
-                XposedBridge.log("$TAG Hooked SurfaceControl.Transaction.setBackgroundBlurRadius safely")
-            } catch (t: Throwable) {
-                XposedBridge.log("$TAG Failed to hook SurfaceControl.Transaction.setBackgroundBlurRadius: ${t.message}")
-            }
-        }
     }
 
     private fun hookLiveConfigReceiver() {
