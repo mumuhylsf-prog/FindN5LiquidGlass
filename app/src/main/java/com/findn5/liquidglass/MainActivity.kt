@@ -227,6 +227,12 @@ class MainActivity : AppCompatActivity() {
 
         setContentView(root)
         refreshUiFromPrefs()
+        broadcastCurrentConfig()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        broadcastCurrentConfig()
     }
 
     private fun broadcastCurrentConfig() {

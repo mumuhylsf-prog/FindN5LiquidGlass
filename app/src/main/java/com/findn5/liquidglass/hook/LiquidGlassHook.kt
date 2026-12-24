@@ -7,6 +7,8 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.graphics.RuntimeShader
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import com.findn5.liquidglass.GlassConfig
 import io.github.libxposed.api.XposedInterface
@@ -291,42 +293,76 @@ float2 lgCalcNormal(float2 p, float2 b, float r) {
         }
     }
 
+    private fun registerReceiverOnContext(ctx: Context) {
+        if (!receiverRegistered.compareAndSet(false, true)) return
+        try {
+            val appCtx = ctx.applicationContext ?: ctx
+            val filter = IntentFilter(GlassConfig.ACTION_UPDATE_CONFIG)
+            val receiver = object : BroadcastReceiver() {
+                override fun onReceive(context: Context?, intent: Intent?) {
+                    if (intent == null) return
+                    val def = GlassConfig.PRESET_IOS26
+                    curEnabled = intent.getBooleanExtra(GlassConfig.KEY_ENABLED, def.enabled)
+                    curRefraction = intent.getFloatExtra(GlassConfig.KEY_REFRACTION, def.refraction)
+                    curBevel = intent.getFloatExtra(GlassConfig.KEY_BEVEL, def.bevelPx)
+                    curDispersion = intent.getFloatExtra(GlassConfig.KEY_DISPERSION, def.dispersion)
+                    curSpecular = intent.getFloatExtra(GlassConfig.KEY_SPECULAR, def.specular)
+                    curTint = intent.getFloatExtra(GlassConfig.KEY_TINT, def.tint)
+                    curBlurScale = intent.getFloatExtra(GlassConfig.KEY_BLUR_SCALE, def.blurScale)
+                    val newVer = configVersion.incrementAndGet()
+                    val snapshot = synchronized(shaderVersions) { shaderVersions.keys.toList() }
+                    for (sh in snapshot) {
+                        pushLiquidGlassUniforms(sh, newVer)
+                    }
+                    Log.i(TAG, "Live config applied in ${appCtx.packageName}: enabled=$curEnabled ref=$curRefraction bevel=$curBevel disp=$curDispersion spec=$curSpecular tint=$curTint blur=$curBlurScale (refreshed ${snapshot.size} shaders)")
+                }
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                appCtx.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED)
+            } else {
+                @Suppress("DEPRECATION")
+                appCtx.registerReceiver(receiver, filter)
+            }
+            Log.i(TAG, "Live config receiver registered in ${appCtx.packageName}")
+        } catch (t: Throwable) {
+            receiverRegistered.set(false)
+            Log.w(TAG, "Failed to register receiver on context: ${t.message}")
+        }
+    }
+
+    private fun tryRegisterFromActivityThread(): Boolean {
+        return try {
+            val at = Class.forName("android.app.ActivityThread")
+            val app = at.getMethod("currentApplication").invoke(null) as? Application
+            if (app != null) {
+                registerReceiverOnContext(app)
+                true
+            } else {
+                false
+            }
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
     private fun hookLiveConfigReceiver() {
+        // 1. Try immediately (in API 102 onPackageReady, Application may already exist!)
+        if (tryRegisterFromActivityThread()) return
+
+        // 2. Retry shortly on main looper once Application finishes binding
+        try {
+            Handler(Looper.getMainLooper()).postDelayed({
+                if (!receiverRegistered.get()) tryRegisterFromActivityThread()
+            }, 1500L)
+        } catch (_: Throwable) {
+        }
+
+        // 3. Also hook Application.onCreate as backup
         try {
             val onCreate = Application::class.java.getDeclaredMethod("onCreate")
             safeHook(onCreate) { chain ->
                 val res = chain.proceed()
-                if (receiverRegistered.compareAndSet(false, true)) {
-                    val app = chain.thisObject as? Application
-                    if (app != null) {
-                        val filter = IntentFilter(GlassConfig.ACTION_UPDATE_CONFIG)
-                        val receiver = object : BroadcastReceiver() {
-                            override fun onReceive(context: Context?, intent: Intent?) {
-                                if (intent == null) return
-                                val def = GlassConfig.PRESET_IOS26
-                                curEnabled = intent.getBooleanExtra(GlassConfig.KEY_ENABLED, def.enabled)
-                                curRefraction = intent.getFloatExtra(GlassConfig.KEY_REFRACTION, def.refraction)
-                                curBevel = intent.getFloatExtra(GlassConfig.KEY_BEVEL, def.bevelPx)
-                                curDispersion = intent.getFloatExtra(GlassConfig.KEY_DISPERSION, def.dispersion)
-                                curSpecular = intent.getFloatExtra(GlassConfig.KEY_SPECULAR, def.specular)
-                                curTint = intent.getFloatExtra(GlassConfig.KEY_TINT, def.tint)
-                                curBlurScale = intent.getFloatExtra(GlassConfig.KEY_BLUR_SCALE, def.blurScale)
-                                val newVer = configVersion.incrementAndGet()
-                                val snapshot = synchronized(shaderVersions) { shaderVersions.keys.toList() }
-                                for (sh in snapshot) {
-                                    pushLiquidGlassUniforms(sh, newVer)
-                                }
-                            }
-                        }
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                            app.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED)
-                        } else {
-                            @Suppress("DEPRECATION")
-                            app.registerReceiver(receiver, filter)
-                        }
-                        Log.i(TAG, "Live config receiver registered in ${app.packageName}")
-                    }
-                }
+                (chain.thisObject as? Application)?.let { registerReceiverOnContext(it) }
                 res
             }
         } catch (t: Throwable) {
