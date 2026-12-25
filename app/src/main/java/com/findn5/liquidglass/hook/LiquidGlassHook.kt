@@ -746,8 +746,9 @@ float2 lgCalcNormal(float2 p, float2 b, float r) {
     }
 
     /**
-     * Force ColorOS UX icon theme to THEME_MATERIAL ("材料") ONLY inside com.android.systemui
-     * (so Star-Island / AstraFlow uses Material icons while com.android.launcher keeps "彩昼").
+     * Force ColorOS UX icon theme to THEME_MATERIAL ("材料") + ART+ redrawn third-party icons
+     * ONLY inside com.android.systemui (so Star-Island / AstraFlow uses Material + ART+ icons
+     * while com.android.launcher keeps "彩昼").
      */
     private fun hookSystemUiMaterialIcons() {
         try {
@@ -771,7 +772,41 @@ float2 lgCalcNormal(float2 p, float2 b, float r) {
             val isArtPlusOn = cfgCls.getDeclaredMethod("isArtPlusOn")
             safeHook(isArtPlusOn) { true }
 
-            Log.i(TAG, "Hooked OplusIconConfig in SystemUI to THEME_MATERIAL ($materialTheme) + ArtPlusOn=true")
+            // Also hook OplusUxIconConfigParser.parseConfig so upstream local `theme` & `artPlus`
+            // bitfield branches (bits 4..7 = theme, bits 8..11 = artPlus) run the full Material+ART+ path!
+            val parserCls = Class.forName("android.app.OplusUxIconConfigParser")
+            val extraCfgCls = Class.forName("oplus.content.res.OplusExtraConfiguration")
+            val uxCfgField = extraCfgCls.getField("mUxIconConfig")
+            val loggedOnce = AtomicBoolean(false)
+            for (m in parserCls.declaredMethods) {
+                if (m.name == "parseConfig" && m.parameterTypes.size >= 2 && m.parameterTypes[1] == extraCfgCls) {
+                    safeHook(m) { chain ->
+                        val extra = chain.getArg(1)
+                        if (extra != null) {
+                            val orig = uxCfgField.getLong(extra)
+                            val patched = (orig and (0xFFL shl 4).inv()) or
+                                ((materialTheme.toLong() and 0xFL) shl 4) or
+                                (1L shl 8)
+                            uxCfgField.setLong(extra, patched)
+                            if (loggedOnce.compareAndSet(false, true)) {
+                                Log.i(
+                                    TAG,
+                                    "Patched SystemUI mUxIconConfig 0x${orig.toString(16)} -> 0x${patched.toString(16)} (material=$materialTheme, artPlus=1)"
+                                )
+                            }
+                            try {
+                                chain.proceed()
+                            } finally {
+                                uxCfgField.setLong(extra, orig)
+                            }
+                        } else {
+                            chain.proceed()
+                        }
+                    }
+                }
+            }
+
+            Log.i(TAG, "Hooked OplusUxIconConfigParser.parseConfig + OplusIconConfig in SystemUI (THEME_MATERIAL=$materialTheme, ArtPlusOn=true)")
         } catch (t: Throwable) {
             Log.w(TAG, "hookSystemUiMaterialIcons failed: ${t.message}")
         }
