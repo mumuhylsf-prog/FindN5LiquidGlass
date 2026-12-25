@@ -37,7 +37,6 @@ class LiquidTabFixHook : XposedModule() {
         private const val XHS_INDEX_ACTIVITY = "com.xingin.xhs.index.v2.IndexActivityV2"
         private const val XHS_HOME_TAB_CLASS = "com.xingin.xhs.homepage.tabbar.view.HomeTabLayout"
 
-        private const val SYSTEMUI_PKG = "com.android.systemui"
         private const val BILI_PKG = "tv.danmaku.bili"
         private const val BILI_MAIN_ACTIVITY = "tv.danmaku.bili.MainActivityV2"
         private const val BILI_STORY_ACTIVITY = "com.bilibili.video.story.StoryVideoActivity"
@@ -126,13 +125,6 @@ class LiquidTabFixHook : XposedModule() {
     override fun onPackageReady(param: XposedModuleInterface.PackageReadyParam) {
         val pkg = param.packageName
         if (!param.isFirstPackage) return
-
-        // SystemUI: keep CrossWindowBlurEnabled=true even in Power Save Mode (fixes Star-Island turning black)
-        if (pkg == SYSTEMUI_PKG) {
-            hookSystemUiKeepBlurInPowerSave()
-            return
-        }
-
         if (pkg != XHS_PKG && pkg != BILI_PKG) return
 
         val userId = Process.myUid() / 100000
@@ -183,26 +175,9 @@ class LiquidTabFixHook : XposedModule() {
                     res
                 }
 
-            logInfo("Loaded v1.0.12 for $pkg (userId=$userId)")
+            logInfo("Loaded v1.0.13 for $pkg (userId=$userId)")
         } catch (t: Throwable) {
             logInfo("Failed to hook $pkg: ${t.message}")
-        }
-    }
-
-    // -------------------------------------------------------------------------
-    // SystemUI: Keep CrossWindowBlurEnabled=true even when Power Save Mode is ON
-    // so AstraFlow (Star-Island) never degrades to solid black in low battery
-    // -------------------------------------------------------------------------
-    private fun hookSystemUiKeepBlurInPowerSave() {
-        try {
-            val cwbCls = Class.forName("android.view.CrossWindowBlurListeners")
-            val isEnabled = cwbCls.getDeclaredMethod("isCrossWindowBlurEnabled")
-            hook(isEnabled)
-                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
-                .intercept { true }
-            logInfo("Loaded v1.0.12 for com.android.systemui: CrossWindowBlurEnabled forced true (survives Power Save Mode)")
-        } catch (t: Throwable) {
-            logInfo("Failed to hook CrossWindowBlurListeners: ${t.message}")
         }
     }
 

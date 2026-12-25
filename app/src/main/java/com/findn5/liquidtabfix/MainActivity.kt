@@ -17,17 +17,15 @@ class MainActivity : Activity() {
         }
 
         val title = TextView(this).apply {
-            text = "LiquidTab 优化补丁 v1.0.12"
+            text = "LiquidTab 优化补丁 v1.0.13"
             textSize = 22f
         }
 
         val desc = TextView(this).apply {
-            text = "\n已包含以下优化（LSPosed 勾选对应应用及系统界面即可）：\n\n" +
-                "1. 系统界面 (com.android.systemui)\n" +
-                "   • 省电模式下强制保持 CrossWindowBlurEnabled=true，让星河岛开省电模式也能继续显示液态玻璃不发黑。\n\n" +
-                "2. 小红书 (com.xingin.xhs)\n" +
+            text = "\n专注第三方 App 的 LiquidTab 体验优化（与系统液态玻璃模块完全独立）：\n\n" +
+                "1. 小红书 (com.xingin.xhs)\n" +
                 "   • 隐藏首页顶栏右上角残留原生搜索胶囊。\n\n" +
-                "3. 哔哩哔哩主空间 (User 0) & 分身 (User 999)\n" +
+                "2. 哔哩哔哩主空间 (User 0) & 分身 (User 999)\n" +
                 "   • 直接修复 GlassHostLayout.resolveSelectedFromViewState() 选中态追踪，彻底解决底栏滑块弹回「首页」的问题。\n" +
                 "   • 主空间完整保留原生顶栏装扮；分身外屏保留 LiquidTab 顶栏、大屏切为 AGSL 单行玻璃边框零闪退。\n" +
                 "   • 竖屏视频进入评论区自动隐藏底部残留「发弹幕」栏块。"
