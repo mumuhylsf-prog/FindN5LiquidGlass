@@ -248,7 +248,7 @@ class LiquidTabFixHook : XposedModule() {
                     res
                 }
 
-            logInfo("Loaded v1.0.19 for $pkg (userId=$userId)")
+            logInfo("Loaded v1.0.20 for $pkg (userId=$userId)")
         } catch (t: Throwable) {
             logInfo("Failed to hook $pkg: ${t.message}")
         }
@@ -400,7 +400,7 @@ class LiquidTabFixHook : XposedModule() {
                 }
             }
 
-            // 2. Track GlassHostLayout.performNavigationSelectionNow(int)
+            // 2. Track GlassHostLayout.performNavigationSelectionNow(int) - ONLY for bottom bar GlassHostLayout!
             for (m in hostCls.declaredMethods) {
                 if (m.name == "performNavigationSelectionNow" &&
                     m.parameterTypes.size == 1 &&
@@ -409,29 +409,46 @@ class LiquidTabFixHook : XposedModule() {
                     hook(m)
                         .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                         .intercept { chain ->
-                            val idx = (chain.getArg(0) as? Int) ?: -1
-                            if (idx in 0..4 && idx != 2) {
-                                lastBiliTabIndex = idx
+                            val host = chain.thisObject as? View
+                            if (host != null && isBottomGlassHost(host)) {
+                                val idx = (chain.getArg(0) as? Int) ?: -1
+                                if (idx in 0..4 && idx != 2) {
+                                    lastBiliTabIndex = idx
+                                }
                             }
                             chain.proceed()
                         }
                 }
             }
 
-            // 3. Override GlassHostLayout.resolveSelectedFromViewState() with tracked tab
+            // 3. Override GlassHostLayout.resolveSelectedFromViewState() ONLY for the bottom nav bar
+            //    (leave top-bar channel GlassHostLayout untouched so its channel slider follows natively!)
             val resolveFromView = hostCls.getDeclaredMethod("resolveSelectedFromViewState")
             hook(resolveFromView)
                 .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                 .intercept { chain ->
-                    chain.proceed()
-                    lastBiliTabIndex
+                    val orig = chain.proceed()
+                    val host = chain.thisObject as? View
+                    if (host != null && isBottomGlassHost(host)) {
+                        lastBiliTabIndex
+                    } else {
+                        orig
+                    }
                 }
 
-            logInfo("Hooked Bilibili dispatchNativeTouch (native w8l.invoke) + resolveSelectedFromViewState (v1.0.17)")
+            logInfo("Hooked Bilibili dispatchNativeTouch (native w8l.invoke) + bottom-only resolveSelectedFromViewState (v1.0.20)")
         } catch (t: Throwable) {
             biliNavStateHooked.set(false)
             logInfo("Failed to hook GlassHostLayout selection: ${t.message}")
         }
+    }
+
+    private fun isBottomGlassHost(host: View): Boolean {
+        val rootH = host.rootView?.height ?: 0
+        if (rootH <= 0) return false
+        val loc = IntArray(2)
+        host.getLocationInWindow(loc)
+        return loc[1] > rootH / 2
     }
 
     private data class ComposeClickTarget(
