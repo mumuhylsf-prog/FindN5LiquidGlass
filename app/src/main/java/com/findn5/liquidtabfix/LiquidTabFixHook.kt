@@ -53,6 +53,7 @@ class LiquidTabFixHook : XposedModule() {
 
         private const val AMAP_PKG = "com.autonavi.minimap"
         private const val AMAP_LITE_TAB_BAR_CLASS = "com.autonavi.bundle.uitemplate.tab.LiteTabBar"
+        private const val BOTTOM_EDGE_BLUR_CLASS = "io.github.offlineglass.hook.glasmio.BottomEdgeBlur"
 
         private const val GLASS_HOST_CLASS = "io.github.offlineglass.hook.GlassHostLayout"
         private const val BILI_NAV_STATE_CLASS =
@@ -260,7 +261,7 @@ class LiquidTabFixHook : XposedModule() {
                     res
                 }
 
-            logInfo("Loaded v1.0.22 for $pkg (userId=$userId)")
+            logInfo("Loaded v1.0.23 for $pkg (userId=$userId)")
         } catch (t: Throwable) {
             logInfo("Failed to hook $pkg: ${t.message}")
         }
@@ -385,6 +386,27 @@ class LiquidTabFixHook : XposedModule() {
                         lp.gravity = targetGravity
                         host.layoutParams = lp
                         host.requestLayout()
+                    }
+
+                    // Also clamp BottomEdgeBlur to the left card width when unfolded so it never blurs right-side map buttons!
+                    visitAllByClassName(root, BOTTOM_EDGE_BLUR_CLASS) { edgeBlur ->
+                        val blp = edgeBlur.layoutParams
+                        if (blp is android.widget.FrameLayout.LayoutParams) {
+                            val wantBlurW = if (isUnfolded && lite.width < rootW - 300) {
+                                (lite.right + 16).coerceAtLeast(targetW + targetLeftMargin)
+                            } else {
+                                ViewGroup.LayoutParams.MATCH_PARENT
+                            }
+                            val wantBlurGravity = Gravity.BOTTOM or Gravity.START
+                            if (blp.width != wantBlurW || blp.gravity != wantBlurGravity || blp.leftMargin != 0) {
+                                blp.width = wantBlurW
+                                blp.leftMargin = 0
+                                blp.rightMargin = 0
+                                blp.gravity = wantBlurGravity
+                                edgeBlur.layoutParams = blp
+                                edgeBlur.requestLayout()
+                            }
+                        }
                     }
                 }
 
