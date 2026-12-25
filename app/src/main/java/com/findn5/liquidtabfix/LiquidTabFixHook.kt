@@ -1431,49 +1431,81 @@ class LiquidTabFixHook : XposedModule() {
     }
 
     // -------------------------------------------------------------------------
-    // Bilibili portrait StoryVideoActivity danmaku bar during comments
+    // Bilibili portrait StoryVideoActivity danmaku bar during comments / sheets
     // -------------------------------------------------------------------------
     private fun attachBiliStoryFix(activity: Activity) {
         val decor = activity.window?.decorView ?: return
         if (!attachedBiliStory.add(activity)) return
 
         val res = activity.resources
-        val commentContainerId = res.getIdentifier("story_comment_container", "id", BILI_PKG)
         val danmakuLayerId = res.getIdentifier("story_ctrl_layer_danmaku", "id", BILI_PKG)
-        if (commentContainerId == 0 || danmakuLayerId == 0) return
+        if (danmakuLayerId == 0) return
+
+        val containerSheetIds = intArrayOf(
+            res.getIdentifier("story_comment_container", "id", BILI_PKG),
+            res.getIdentifier("story_secondary_comment_container", "id", BILI_PKG),
+            res.getIdentifier("story_dialog_component_container", "id", BILI_PKG),
+            res.getIdentifier("story_bottom_right_sheet_component_layout", "id", BILI_PKG),
+            res.getIdentifier("story_web_container_root_layout", "id", BILI_PKG),
+            res.getIdentifier("story_v3_web_container_root_layout", "id", BILI_PKG),
+            res.getIdentifier("fl_right_side_container", "id", BILI_PKG)
+        ).filter { it != 0 }.toIntArray()
+
+        val directSheetIds = intArrayOf(
+            res.getIdentifier("story_dialog_related_video", "id", BILI_PKG),
+            res.getIdentifier("story_dialog_space", "id", BILI_PKG),
+            res.getIdentifier("story_dialog_season", "id", BILI_PKG),
+            res.getIdentifier("story_dialog_staff", "id", BILI_PKG),
+            res.getIdentifier("story_dialog_up_guardian", "id", BILI_PKG),
+            res.getIdentifier("story_tab_dialog_layout", "id", BILI_PKG),
+            res.getIdentifier("story_tab_drag_area", "id", BILI_PKG),
+            res.getIdentifier("story_space_head", "id", BILI_PKG),
+            res.getIdentifier("story_bottom_pager", "id", BILI_PKG)
+        ).filter { it != 0 }.toIntArray()
 
         val loc = IntArray(2)
-        var lastCheckMs = 0L
+        var lastSheetOpen = false
 
         fun syncDanmakuVisibility() {
+            val decorW = decor.width.takeIf { it > 0 } ?: res.displayMetrics.widthPixels
             val decorH = decor.height.takeIf { it > 0 } ?: res.displayMetrics.heightPixels
-            val commentOpen = isCommentSheetActuallyOpen(decor, commentContainerId, decorH, loc)
+            var sheetOpen = isAnyStorySheetOpen(
+                decor, containerSheetIds, directSheetIds, decorW, decorH, loc
+            )
+            if (!sheetOpen) {
+                sheetOpen = isAnyDanmakuOccludedByLaterSibling(
+                    decor, danmakuLayerId, decorW, decorH, loc
+                )
+            }
+            var changed = false
             updateAllById(decor, danmakuLayerId) { v ->
-                if (commentOpen) {
+                if (sheetOpen) {
                     if (v.visibility == View.VISIBLE || v.alpha > 0f) {
                         v.setTag(TAG_HIDDEN_BY_FIX, true)
                         v.visibility = View.INVISIBLE
                         v.alpha = 0f
+                        changed = true
                     }
                 } else {
                     if (v.getTag(TAG_HIDDEN_BY_FIX) == true) {
                         v.setTag(TAG_HIDDEN_BY_FIX, null)
                         v.visibility = View.VISIBLE
                         v.alpha = 1f
+                        changed = true
                     }
                 }
+            }
+            if (sheetOpen != lastSheetOpen || changed) {
+                lastSheetOpen = sheetOpen
+                decor.invalidate()
             }
         }
 
         decor.viewTreeObserver.addOnPreDrawListener(object : ViewTreeObserver.OnPreDrawListener {
             override fun onPreDraw(): Boolean {
-                val now = SystemClock.uptimeMillis()
-                if (now - lastCheckMs >= 60L) {
-                    lastCheckMs = now
-                    try {
-                        syncDanmakuVisibility()
-                    } catch (_: Throwable) {
-                    }
+                try {
+                    syncDanmakuVisibility()
+                } catch (_: Throwable) {
                 }
                 return true
             }
@@ -1509,28 +1541,153 @@ class LiquidTabFixHook : XposedModule() {
         }
     }
 
-    private fun isCommentSheetActuallyOpen(root: View, targetId: Int, decorH: Int, loc: IntArray): Boolean {
-        if (root.id == targetId && root is ViewGroup) {
-            if (root.isShown && root.width > 0 && root.height > 200 && root.childCount > 0) {
-                var hasVisibleChild = false
-                for (i in 0 until root.childCount) {
-                    val c = root.getChildAt(i)
-                    if (c != null && c.isShown && c.height > 150 && c.alpha > 0.05f) {
-                        hasVisibleChild = true
-                        break
+    private fun isAnyStorySheetOpen(
+        root: View,
+        containerIds: IntArray,
+        directIds: IntArray,
+        decorW: Int,
+        decorH: Int,
+        loc: IntArray
+    ): Boolean {
+        if (!root.isShown || root.alpha <= 0.05f) return false
+        val id = root.id
+        if (id != View.NO_ID) {
+            for (cid in containerIds) {
+                if (id == cid && root is ViewGroup && root.width > 0 && root.height > 150 && root.childCount > 0) {
+                    var hasVisibleChild = false
+                    for (i in 0 until root.childCount) {
+                        val c = root.getChildAt(i)
+                        if (c != null && c.isShown && c.height > 100 && c.alpha > 0.05f) {
+                            hasVisibleChild = true
+                            break
+                        }
+                    }
+                    if (hasVisibleChild) {
+                        root.getLocationOnScreen(loc)
+                        if (loc[1] < decorH - 40 && loc[1] + root.height > 40 &&
+                            loc[0] < decorW - 40 && loc[0] + root.width > 40
+                        ) {
+                            return true
+                        }
                     }
                 }
-                if (hasVisibleChild) {
+            }
+            for (did in directIds) {
+                if (id == did && root.width > 0 && root.height > 0) {
                     root.getLocationOnScreen(loc)
-                    if (loc[1] < decorH - 120 && loc[1] + root.height > 200) {
+                    if (loc[1] < decorH - 20 && loc[1] + root.height > 20 &&
+                        loc[0] < decorW - 20 && loc[0] + root.width > 20
+                    ) {
                         return true
                     }
                 }
             }
         }
+        val cls = root.javaClass.name
+        if ((cls == "com.bilibili.video.story.view.StoryTabDragArea" ||
+                cls == "com.bilibili.video.story.view.StoryDialogExpandButton") &&
+            root.width > 0 && root.height > 0
+        ) {
+            root.getLocationOnScreen(loc)
+            if (loc[1] < decorH - 20 && loc[1] + root.height > 20 &&
+                loc[0] < decorW - 20 && loc[0] + root.width > 20
+            ) {
+                return true
+            }
+        }
         if (root is ViewGroup) {
             for (i in 0 until root.childCount) {
-                if (isCommentSheetActuallyOpen(root.getChildAt(i), targetId, decorH, loc)) {
+                if (isAnyStorySheetOpen(root.getChildAt(i), containerIds, directIds, decorW, decorH, loc)) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private fun isAnyDanmakuOccludedByLaterSibling(
+        root: View,
+        danmakuLayerId: Int,
+        decorW: Int,
+        decorH: Int,
+        loc: IntArray
+    ): Boolean {
+        if (root.id == danmakuLayerId && root.width > 0 && root.height > 0 && areAncestorsVisible(root)) {
+            root.getLocationOnScreen(loc)
+            val dL = loc[0]
+            val dT = loc[1]
+            val dR = dL + root.width
+            val dB = dT + root.height
+            if (dT < decorH && dB > 0 && dL < decorW && dR > 0) {
+                var cur: View = root
+                var p = cur.parent
+                while (p is ViewGroup) {
+                    val idx = p.indexOfChild(cur)
+                    if (idx >= 0) {
+                        for (i in (idx + 1) until p.childCount) {
+                            val sib = p.getChildAt(i)
+                            if (sib != null && sib.isShown && sib.alpha > 0.05f &&
+                                sib.width > decorW / 3 && sib.height > decorH / 4
+                            ) {
+                                if (hasCoveringContentOverlap(sib, dL, dT, dR, dB, loc, 0)) {
+                                    return true
+                                }
+                            }
+                        }
+                    }
+                    cur = p
+                    p = cur.parent
+                }
+            }
+        }
+        if (root is ViewGroup) {
+            for (i in 0 until root.childCount) {
+                if (isAnyDanmakuOccludedByLaterSibling(root.getChildAt(i), danmakuLayerId, decorW, decorH, loc)) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private fun areAncestorsVisible(v: View): Boolean {
+        var p = v.parent
+        while (p is View) {
+            if (p.visibility != View.VISIBLE || p.alpha <= 0.05f) return false
+            p = p.parent
+        }
+        return true
+    }
+
+    private fun hasCoveringContentOverlap(
+        v: View,
+        dL: Int,
+        dT: Int,
+        dR: Int,
+        dB: Int,
+        loc: IntArray,
+        depth: Int
+    ): Boolean {
+        if (!v.isShown || v.alpha <= 0.05f || v.width <= 0 || v.height <= 0) return false
+        v.getLocationOnScreen(loc)
+        val l = loc[0]
+        val t = loc[1]
+        val r = l + v.width
+        val b = t + v.height
+        if (r <= dL + 10 || l >= dR - 10 || b <= dT + 10 || t >= dB - 10) return false
+        if (v.height > 120) {
+            val bg = v.background
+            if (bg != null && bg.alpha > 15) return true
+            val cls = v.javaClass.name
+            if (cls.contains("RecyclerView") || cls.contains("ViewPager") ||
+                cls.contains("WebView") || cls.contains("ComposeView")
+            ) {
+                return true
+            }
+        }
+        if (v is ViewGroup && depth < 12) {
+            for (i in 0 until v.childCount) {
+                if (hasCoveringContentOverlap(v.getChildAt(i), dL, dT, dR, dB, loc, depth + 1)) {
                     return true
                 }
             }

@@ -17,7 +17,7 @@ class MainActivity : Activity() {
         }
 
         val title = TextView(this).apply {
-            text = "LiquidTab 优化补丁 v1.0.23"
+            text = "LiquidTab 优化补丁 v1.0.24"
             textSize = 22f
         }
 
@@ -26,9 +26,11 @@ class MainActivity : Activity() {
                 "1. 小红书 (com.xingin.xhs)\n" +
                 "   • 隐藏首页顶栏右上角残留原生搜索胶囊。\n\n" +
                 "2. 哔哩哔哩主空间 (User 0) & 分身 (User 999)\n" +
-                "   • 直接修复 GlassHostLayout.resolveSelectedFromViewState() 选中态追踪，彻底解决底栏滑块弹回「首页」的问题。\n" +
-                "   • 主空间完整保留原生顶栏装扮；分身外屏保留 LiquidTab 顶栏、大屏切为 AGSL 单行玻璃边框零闪退。\n" +
-                "   • 竖屏视频进入评论区自动隐藏底部残留「发弹幕」栏块。"
+                "   • 修复 GlassHostLayout 选中态追踪，解决底栏滑块弹回「首页」。\n" +
+                "   • 主空间保留原生顶栏装扮；分身外屏/大屏均由 LiquidTab 接管顶栏。\n" +
+                "   • 竖屏模式拉起评论、详情相关视频、右划作者投稿等浮层时，即时隐藏底部残留「发弹幕」液态玻璃。\n\n" +
+                "3. 高德地图 (com.autonavi.minimap)\n" +
+                "   • 裁剪底栏液态玻璃防右侧穿模，大屏与左侧卡片宽度及模糊区域对齐。"
             textSize = 15f
             setLineSpacing(8f, 1.15f)
         }
