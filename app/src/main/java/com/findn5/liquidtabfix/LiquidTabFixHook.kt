@@ -180,7 +180,7 @@ class LiquidTabFixHook : XposedModule() {
                     res
                 }
 
-            logInfo("Loaded v1.0.15 for $pkg (userId=$userId)")
+            logInfo("Loaded v1.0.16 for $pkg (userId=$userId)")
         } catch (t: Throwable) {
             logInfo("Failed to hook $pkg: ${t.message}")
         }
@@ -307,89 +307,260 @@ class LiquidTabFixHook : XposedModule() {
                     lastBiliTabIndex
                 }
 
-            logInfo("Hooked Bilibili dispatchNativeTouch (inset-aware) + resolveSelectedFromViewState (v1.0.15)")
+            logInfo("Hooked Bilibili dispatchNativeTouch (Compose Semantics) + resolveSelectedFromViewState (v1.0.16)")
         } catch (t: Throwable) {
             biliNavStateHooked.set(false)
             logInfo("Failed to hook GlassHostLayout selection: ${t.message}")
         }
     }
 
+    private data class ComposeClickTarget(
+        val centerX: Float,
+        val left: Float,
+        val right: Float,
+        val actionFn: Any,
+        val label: String
+    )
+
+    private fun tryInvokeComposeSemanticsClick(source: ViewGroup, index: Int, count: Int): Boolean {
+        val composeView = findAndroidComposeView(source) ?: return false
+        try {
+            // 1. Find SemanticsOwner via method or field on AndroidComposeView
+            var semanticsOwner: Any? = null
+            for (m in composeView.javaClass.methods) {
+                if (m.parameterTypes.isEmpty() && m.returnType.name.contains("SemanticsOwner")) {
+                    semanticsOwner = m.invoke(composeView)
+                    break
+                }
+            }
+            if (semanticsOwner == null) {
+                var c: Class<*>? = composeView.javaClass
+                while (c != null && semanticsOwner == null) {
+                    for (f in c.declaredFields) {
+                        if (f.type.name.contains("SemanticsOwner")) {
+                            f.isAccessible = true
+                            semanticsOwner = f.get(composeView)
+                            break
+                        }
+                    }
+                    c = c.superclass
+                }
+            }
+            if (semanticsOwner == null) {
+                logInfo("Compose SemanticsOwner not found on ${composeView.javaClass.name}")
+                return false
+            }
+
+            // 2. Get root SemanticsNode (prefer unmergedRootSemanticsNode, fallback to any SemanticsNode getter)
+            var rootNode: Any? = null
+            for (m in semanticsOwner.javaClass.methods) {
+                if (m.parameterTypes.isEmpty() && m.name.contains("UnmergedRoot")) {
+                    rootNode = m.invoke(semanticsOwner)
+                    break
+                }
+            }
+            if (rootNode == null) {
+                for (m in semanticsOwner.javaClass.methods) {
+                    if (m.parameterTypes.isEmpty() && m.returnType.name.contains("SemanticsNode")) {
+                        rootNode = m.invoke(semanticsOwner)
+                        break
+                    }
+                }
+            }
+            if (rootNode == null) {
+                logInfo("Compose root SemanticsNode not found on ${semanticsOwner.javaClass.name}")
+                return false
+            }
+
+            // 3. Walk tree and collect all clickable SemanticsNodes with OnClick action
+            val targets = ArrayList<ComposeClickTarget>()
+            collectComposeClickTargets(rootNode, targets, 0)
+            if (targets.isEmpty()) {
+                logInfo("Compose Semantics tree had 0 clickable targets")
+                return false
+            }
+
+            targets.sortBy { it.centerX }
+            val w = source.width.toFloat().coerceAtLeast(1f)
+            val wantX = w * (index + 0.5f) / count.toFloat()
+
+            val chosen = if (targets.size == count) {
+                targets[index]
+            } else {
+                targets.minByOrNull { kotlin.math.abs(it.centerX - wantX) } ?: return false
+            }
+
+            // Invoke Kotlin Function0.invoke()
+            val invokeMethod = chosen.actionFn.javaClass.methods.firstOrNull {
+                it.name == "invoke" && it.parameterTypes.isEmpty()
+            }
+            if (invokeMethod == null) {
+                logInfo("Compose OnClick actionFn has no 0-arg invoke(): ${chosen.actionFn.javaClass.name}")
+                return false
+            }
+            invokeMethod.isAccessible = true
+            val res = invokeMethod.invoke(chosen.actionFn)
+            logInfo(
+                "Bili Compose Semantics CLICKED idx=$index/$count targets=${targets.size} " +
+                    "chosen=[${chosen.label} cx=${chosen.centerX.toInt()}] res=$res"
+            )
+            return true
+        } catch (t: Throwable) {
+            logInfo("Compose Semantics click error: ${t.javaClass.simpleName}: ${t.message}")
+            return false
+        }
+    }
+
+    private fun collectComposeClickTargets(node: Any, out: MutableList<ComposeClickTarget>, depth: Int) {
+        if (depth > 16) return
+        try {
+            // Get SemanticsConfiguration
+            var config: Any? = null
+            for (m in node.javaClass.methods) {
+                if (m.parameterTypes.isEmpty() &&
+                    (m.name == "getConfig" || m.returnType.name.contains("SemanticsConfiguration"))
+                ) {
+                    config = m.invoke(node)
+                    break
+                }
+            }
+            if (config is Iterable<*>) {
+                var onClickFn: Any? = null
+                val labelSb = StringBuilder()
+                for (entryObj in config) {
+                    val entry = entryObj as? Map.Entry<*, *> ?: continue
+                    val key = entry.key ?: continue
+                    val value = entry.value ?: continue
+                    val keyName = try {
+                        val nm = key.javaClass.methods.firstOrNull { it.name == "getName" && it.parameterTypes.isEmpty() }
+                        (nm?.invoke(key) as? String) ?: key.toString()
+                    } catch (_: Throwable) {
+                        key.toString()
+                    }
+                    if (keyName.contains("OnClick", ignoreCase = true)) {
+                        // AccessibilityAction(label, action)
+                        for (m in value.javaClass.methods) {
+                            if (m.parameterTypes.isEmpty() && (m.name == "getAction" || m.returnType.name.contains("Function"))) {
+                                val fn = m.invoke(value)
+                                if (fn != null) {
+                                    onClickFn = fn
+                                    break
+                                }
+                            }
+                        }
+                    } else if (keyName.contains("ContentDescription", ignoreCase = true) ||
+                        keyName.contains("Text", ignoreCase = true)
+                    ) {
+                        if (labelSb.isNotEmpty()) labelSb.append("|")
+                        labelSb.append(value.toString().take(24))
+                    }
+                }
+                if (onClickFn != null) {
+                    // Get boundsInRoot() -> androidx.compose.ui.geometry.Rect
+                    var left = 0f
+                    var right = 0f
+                    for (m in node.javaClass.methods) {
+                        if (m.parameterTypes.isEmpty() && m.name.contains("BoundsInRoot")) {
+                            val rect = m.invoke(node)
+                            if (rect != null) {
+                                left = (rect.javaClass.methods.firstOrNull { it.name == "getLeft" }?.invoke(rect) as? Float) ?: 0f
+                                right = (rect.javaClass.methods.firstOrNull { it.name == "getRight" }?.invoke(rect) as? Float) ?: 0f
+                            }
+                            break
+                        }
+                    }
+                    if (right > left) {
+                        out.add(ComposeClickTarget((left + right) * 0.5f, left, right, onClickFn, labelSb.toString()))
+                    }
+                }
+            }
+
+            // Recurse into children
+            for (m in node.javaClass.methods) {
+                if (m.parameterTypes.isEmpty() && (m.name == "getChildren" || m.name == "getReplacedChildren\$ui_release")) {
+                    val children = m.invoke(node) as? List<*>
+                    if (children != null) {
+                        for (child in children) {
+                            if (child != null) collectComposeClickTargets(child, out, depth + 1)
+                        }
+                        break
+                    }
+                }
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun findAndroidComposeView(v: View): View? {
+        if (v.javaClass.name == "androidx.compose.ui.platform.AndroidComposeView") return v
+        if (v is ViewGroup) {
+            for (i in 0 until v.childCount) {
+                val found = findAndroidComposeView(v.getChildAt(i))
+                if (found != null) return found
+            }
+        }
+        return null
+    }
+
     private fun dispatchComposeTabClick(source: ViewGroup, index: Int, count: Int): Boolean {
-        val w = source.width
-        val h = source.height
+        // 1. Primary: invoke Compose Semantics OnClick directly (bypasses touch interception & alpha=0)
+        if (tryInvokeComposeSemanticsClick(source, index, count)) {
+            return true
+        }
+
+        // 2. Fallback: dispatch async DOWN -> 35ms -> UP directly to AndroidComposeView with temp alpha
+        val target = findAndroidComposeView(source) ?: source
+        val w = target.width
+        val h = target.height
         if (w <= 0 || h <= 0) return false
 
-        val bottomInset = if (Build.VERSION.SDK_INT >= 30) {
-            source.rootWindowInsets?.getInsets(WindowInsets.Type.navigationBars())?.bottom ?: 0
-        } else {
-            0
-        }
-        val effectiveH = if (bottomInset in 1 until (h - 24)) h - bottomInset else h
         val tapX = w.toFloat() * (index + 0.5f) / count.toFloat()
-
-        // Try dead-center of the real tab row above the nav bar inset first, then fallbacks
-        val candidateYs = floatArrayOf(
-            effectiveH * 0.5f,
-            (h * 0.22f).coerceAtLeast(12f),
-            h * 0.5f
-        )
+        val tapY = h * 0.5f
 
         val prop = MotionEvent.PointerProperties().apply {
             id = 0
             toolType = MotionEvent.TOOL_TYPE_FINGER
         }
         val props = arrayOf(prop)
+        val coords = arrayOf(
+            MotionEvent.PointerCoords().apply {
+                x = tapX
+                y = tapY
+                pressure = 1.0f
+                size = 1.0f
+            }
+        )
 
-        for (tapY in candidateYs) {
-            val downTime = SystemClock.uptimeMillis()
-            val coords = arrayOf(
-                MotionEvent.PointerCoords().apply {
-                    x = tapX
-                    y = tapY
-                    pressure = 1.0f
-                    size = 1.0f
-                }
-            )
-            val down = MotionEvent.obtain(
-                downTime, downTime, MotionEvent.ACTION_DOWN,
+        val origAlpha = source.alpha
+        if (origAlpha == 0f) source.alpha = 0.01f
+        val downTime = SystemClock.uptimeMillis()
+        val down = MotionEvent.obtain(
+            downTime, downTime, MotionEvent.ACTION_DOWN,
+            1, props, coords, 0, 0, 1.0f, 1.0f, 0, 0,
+            InputDevice.SOURCE_TOUCHSCREEN, 0
+        )
+        val downHandled = try {
+            target.dispatchTouchEvent(down)
+        } finally {
+            down.recycle()
+        }
+
+        target.postDelayed({
+            val up = MotionEvent.obtain(
+                downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP,
                 1, props, coords, 0, 0, 1.0f, 1.0f, 0, 0,
                 InputDevice.SOURCE_TOUCHSCREEN, 0
             )
-            var downHandled = false
             try {
-                downHandled = source.dispatchTouchEvent(down)
+                val upHandled = target.dispatchTouchEvent(up)
+                logInfo("Bili Compose async fallback idx=$index/$count w=$w h=$h x=${tapX.toInt()} y=${tapY.toInt()} down=$downHandled up=$upHandled")
             } finally {
-                down.recycle()
+                up.recycle()
+                if (origAlpha == 0f) source.alpha = 0f
             }
-            if (downHandled) {
-                val up = MotionEvent.obtain(
-                    downTime, downTime + 20L, MotionEvent.ACTION_UP,
-                    1, props, coords, 0, 0, 1.0f, 1.0f, 0, 0,
-                    InputDevice.SOURCE_TOUCHSCREEN, 0
-                )
-                var upHandled = false
-                try {
-                    upHandled = source.dispatchTouchEvent(up)
-                } finally {
-                    up.recycle()
-                }
-                logInfo("Bili Compose click idx=$index/$count w=$w h=$h inset=$bottomInset x=${tapX.toInt()} y=${tapY.toInt()} down=$downHandled up=$upHandled")
-                return true
-            } else {
-                val cancel = MotionEvent.obtain(
-                    downTime, downTime + 5L, MotionEvent.ACTION_CANCEL,
-                    1, props, coords, 0, 0, 1.0f, 1.0f, 0, 0,
-                    InputDevice.SOURCE_TOUCHSCREEN, 0
-                )
-                try {
-                    source.dispatchTouchEvent(cancel)
-                } finally {
-                    cancel.recycle()
-                }
-            }
-        }
-        logInfo("Bili Compose click MISSED idx=$index/$count w=$w h=$h inset=$bottomInset x=${tapX.toInt()}")
-        return false
+        }, 35L)
+
+        return downHandled
     }
 
     // -------------------------------------------------------------------------
