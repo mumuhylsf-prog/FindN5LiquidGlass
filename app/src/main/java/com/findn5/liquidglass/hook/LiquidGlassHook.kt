@@ -107,77 +107,79 @@ float2 lgCalcNormal(float2 p, float2 b, float r) {
         private const val AGSL_REFRACT_BODY = """
     if (u_lgParams2.y > 0.5 && u_lgParams.x > 0.001 && min(rectData.halfSize.x, rectData.halfSize.y) < 750.0) {
         float lgR = min(rectData.coner, min(rectData.halfSize.x, rectData.halfSize.y));
-        float lgD = lgSdRoundBox(rectData.pos, rectData.halfSize, lgR);
-        float lgEdge = max(-lgD, 0.0);
-        float lgBevel = max(min(u_lgParams.y, min(rectData.halfSize.x, rectData.halfSize.y)), 1.0);
-        float lgT = clamp(lgEdge / lgBevel, 0.0, 1.0);
-        float lgInvT = 1.0 - lgT;
-        float lgSlope = pow(lgInvT, 1.65) * 2.4;
-        float2 lgN = lgCalcNormal(rectData.pos, rectData.halfSize, lgR);
+        float lgD = __LG_SDF_EXPR__;
+        if (lgD <= 0.5) {
+            float lgEdge = max(-lgD, 0.0);
+            float lgBevel = max(min(u_lgParams.y, min(rectData.halfSize.x, rectData.halfSize.y)), 1.0);
+            float lgT = clamp(lgEdge / lgBevel, 0.0, 1.0);
+            float lgInvT = 1.0 - lgT;
+            float lgSlope = pow(lgInvT, 1.65) * 2.4;
+            float2 lgN = lgCalcNormal(rectData.pos, rectData.halfSize, min(lgR * 0.65, min(rectData.halfSize.x, rectData.halfSize.y)));
 
-        float lgShiftMag = lgBevel * u_lgParams.x * 2.55;
-        float2 lgShiftCoords = -lgN * lgSlope * lgShiftMag;
-        float2 lgCenterNorm = rectData.pos / max(rectData.halfSize, float2(1.0));
-        lgShiftCoords += -lgCenterNorm * lgInvT * 8.0 * u_lgParams.x;
+            float lgShiftMag = lgBevel * u_lgParams.x * 2.55;
+            float2 lgShiftCoords = -lgN * lgSlope * lgShiftMag;
+            float2 lgCenterNorm = rectData.pos / max(rectData.halfSize, float2(1.0));
+            lgShiftCoords += -lgCenterNorm * lgInvT * 8.0 * u_lgParams.x;
 
-        float2 lgShiftPos = float2(lgShiftCoords.x, -lgShiftCoords.y);
-        float lgDisp = u_lgParams.z * 1.25;
+            float2 lgShiftPos = float2(lgShiftCoords.x, -lgShiftCoords.y);
+            float lgDisp = u_lgParams.z * 1.25;
 
-        float2 lgPosR = position + lgShiftPos * (1.0 + lgDisp);
-        float2 lgPosG = position + lgShiftPos;
-        float2 lgPosB = position + lgShiftPos * (1.0 - lgDisp);
+            float2 lgPosR = position + lgShiftPos * (1.0 + lgDisp);
+            float2 lgPosG = position + lgShiftPos;
+            float2 lgPosB = position + lgShiftPos * (1.0 - lgDisp);
 
-        float2 lgMapR = (uMatrix * float3((lgPosR - matrixTrans) / matrixScale / matrixScale, 0.0)).xy;
-        float2 lgMapG = (uMatrix * float3((lgPosG - matrixTrans) / matrixScale / matrixScale, 0.0)).xy;
-        float2 lgMapB = (uMatrix * float3((lgPosB - matrixTrans) / matrixScale / matrixScale, 0.0)).xy;
+            float2 lgMapR = (uMatrix * float3((lgPosR - matrixTrans) / matrixScale / matrixScale, 0.0)).xy;
+            float2 lgMapG = (uMatrix * float3((lgPosG - matrixTrans) / matrixScale / matrixScale, 0.0)).xy;
+            float2 lgMapB = (uMatrix * float3((lgPosB - matrixTrans) / matrixScale / matrixScale, 0.0)).xy;
 
-        half3 lgRef = half3(
-            uniBDFBitmap.eval(lgMapR).r,
-            uniBDFBitmap.eval(lgMapG).g,
-            uniBDFBitmap.eval(lgMapB).b
-        );
+            half3 lgRef = half3(
+                uniBDFBitmap.eval(lgMapR).r,
+                uniBDFBitmap.eval(lgMapG).g,
+                uniBDFBitmap.eval(lgMapB).b
+            );
 
-        // Vivid chromatic saturation along the curved glass rim (prism color bending!)
-        half lgBgLuma = dot(lgRef, half3(0.2126, 0.7152, 0.0722));
-        half lgSat = mix(half(1.12), half(1.48), half(lgInvT));
-        lgRef = mix(half3(lgBgLuma), lgRef, lgSat);
+            // Vivid chromatic saturation along the curved glass rim (prism color bending!)
+            half lgBgLuma = dot(lgRef, half3(0.2126, 0.7152, 0.0722));
+            half lgSat = mix(half(1.12), half(1.48), half(lgInvT));
+            lgRef = mix(half3(lgBgLuma), lgRef, lgSat);
 
-        // Keep glass genuinely crystal-transparent; preserve:
-        // 1) vivid colored active tiles (e.g. blue/green/orange toggles)
-        // 2) vertical volume/brightness sliders so the progress bar is ALWAYS clearly visible!
-        half3 lgOrig = outputCol.rgb;
-        half lgOrigChroma = max(lgOrig.r, max(lgOrig.g, lgOrig.b)) - min(lgOrig.r, min(lgOrig.g, lgOrig.b));
-        half lgColorKeep = smoothstep(half(0.14), half(0.42), lgOrigChroma) * half(0.45);
-        bool lgIsVerticalSlider = rectData.halfSize.y > rectData.halfSize.x * 1.45;
-        half lgKeep = lgIsVerticalSlider ? max(lgColorKeep, half(0.82)) : lgColorKeep;
-        lgRef = mix(lgRef, lgOrig, lgKeep);
+            // Keep glass genuinely crystal-transparent; preserve:
+            // 1) vivid colored active tiles (e.g. blue/green/orange toggles)
+            // 2) vertical volume/brightness sliders so the progress bar is ALWAYS clearly visible!
+            half3 lgOrig = outputCol.rgb;
+            half lgOrigChroma = max(lgOrig.r, max(lgOrig.g, lgOrig.b)) - min(lgOrig.r, min(lgOrig.g, lgOrig.b));
+            half lgColorKeep = smoothstep(half(0.14), half(0.42), lgOrigChroma) * half(0.45);
+            bool lgIsVerticalSlider = rectData.halfSize.y > rectData.halfSize.x * 1.45;
+            half lgKeep = lgIsVerticalSlider ? max(lgColorKeep, half(0.82)) : lgColorKeep;
+            lgRef = mix(lgRef, lgOrig, lgKeep);
 
-        // Subtle 3D glass thickness dark refraction groove just inside the outer bright rim
-        float lgGroove = smoothstep(lgBevel * 0.48, lgBevel * 0.14, lgEdge) * smoothstep(0.5, lgBevel * 0.14, lgEdge);
-        lgRef *= (half(1.0) - half(lgGroove * 0.14 * min(u_lgParams.x + 0.25, 1.2)));
+            // Subtle 3D glass thickness dark refraction groove just inside the outer bright rim
+            float lgGroove = smoothstep(lgBevel * 0.48, lgBevel * 0.14, lgEdge) * smoothstep(0.5, lgBevel * 0.14, lgEdge);
+            lgRef *= (half(1.0) - half(lgGroove * 0.14 * min(u_lgParams.x + 0.25, 1.2)));
 
-        // Controlled glass tint (never blows out to solid white)
-        half lgFinalLuma = dot(lgRef, half3(0.2126, 0.7152, 0.0722));
-        half lgOverBright = smoothstep(half(0.60), half(0.92), lgFinalLuma);
-        lgRef *= mix(half(1.0), half(0.86), lgOverBright);
-        half lgDarkFactor = clamp(half(1.0) - smoothstep(half(0.30), half(0.65), lgFinalLuma), half(0.0), half(1.0));
-        lgRef = mix(lgRef, half3(0.90, 0.95, 1.0), half(u_lgParams2.x) * lgDarkFactor * half(0.28));
+            // Controlled glass tint (never blows out to solid white)
+            half lgFinalLuma = dot(lgRef, half3(0.2126, 0.7152, 0.0722));
+            half lgOverBright = smoothstep(half(0.60), half(0.92), lgFinalLuma);
+            lgRef *= mix(half(1.0), half(0.86), lgOverBright);
+            half lgDarkFactor = clamp(half(1.0) - smoothstep(half(0.30), half(0.65), lgFinalLuma), half(0.0), half(1.0));
+            lgRef = mix(lgRef, half3(0.90, 0.95, 1.0), half(u_lgParams2.x) * lgDarkFactor * half(0.28));
 
-        // Crisp double-sided glass rim specular + prismatic edge tint
-        float lgRim = smoothstep(3.0, 0.0, lgEdge);
-        float lgFine = smoothstep(1.4, 0.0, lgEdge);
-        float2 lgL = normalize(float2(0.65, 0.76));
-        float lgNdl1 = max(dot(lgN, -lgL), 0.0);
-        float lgNdl2 = max(dot(lgN,  lgL), 0.0);
+            // Crisp double-sided glass rim specular + prismatic edge tint
+            float lgRim = smoothstep(3.0, 0.0, lgEdge);
+            float lgFine = smoothstep(1.4, 0.0, lgEdge);
+            float2 lgL = normalize(float2(0.65, 0.76));
+            float lgNdl1 = max(dot(lgN, -lgL), 0.0);
+            float lgNdl2 = max(dot(lgN,  lgL), 0.0);
 
-        float lgSpecRaw = (pow(lgNdl1, 2.4) * lgRim * 0.72 + pow(lgNdl1, 6.5) * lgFine * 0.62
-                         + pow(lgNdl2, 2.8) * lgRim * 0.34 + pow(lgNdl2, 5.5) * lgFine * 0.26)
-                         * u_lgParams.w;
+            float lgSpecRaw = (pow(lgNdl1, 2.4) * lgRim * 0.72 + pow(lgNdl1, 6.5) * lgFine * 0.62
+                             + pow(lgNdl2, 2.8) * lgRim * 0.34 + pow(lgNdl2, 5.5) * lgFine * 0.26)
+                             * u_lgParams.w;
 
-        half lgSpecAmt = half(lgSpecRaw) * mix(half(0.95), half(0.28), lgOverBright);
-        half3 lgSpecCol = half3(1.0) + half3(0.14, 0.03, -0.14) * half(u_lgParams.z * (lgNdl1 - lgNdl2));
-        half3 lgOut = lgRef + (half3(1.0) - lgRef) * lgSpecCol * clamp(lgSpecAmt, half(0.0), half(0.80));
-        outputCol = half4(clamp(lgOut, half3(0.0), half3(1.0)), outputCol.a);
+            half lgSpecAmt = half(lgSpecRaw) * mix(half(0.95), half(0.28), lgOverBright);
+            half3 lgSpecCol = half3(1.0) + half3(0.14, 0.03, -0.14) * half(u_lgParams.z * (lgNdl1 - lgNdl2));
+            half3 lgOut = lgRef + (half3(1.0) - lgRef) * lgSpecCol * clamp(lgSpecAmt, half(0.0), half(0.80));
+            outputCol = half4(clamp(lgOut, half3(0.0), half3(1.0)), outputCol.a);
+        }
     }
 """
     }
@@ -537,31 +539,45 @@ float2 lgCalcNormal(float2 p, float2 b, float r) {
         val returnIdx = original.lastIndexOf(RETURN_ANCHOR)
         if (mainIdx < 0 || returnIdx <= mainIdx) return
 
-        val patched = buildString(original.length + 2400) {
-            append(original, 0, mainIdx)
-            append(AGSL_HEADER_AND_HELPERS)
-            append('\n')
-            append(original, mainIdx, returnIdx)
-            append('\n')
-            append(AGSL_REFRACT_BODY)
-            append('\n')
-            append(original, returnIdx, original.length)
+        val mainBody = original.substring(mainIdx, returnIdx)
+        val sdfCandidates = buildList {
+            if (mainBody.contains("shapeResult.sdf")) add("shapeResult.sdf")
+            if (mainBody.contains("sdf =") || mainBody.contains("float sdf")) add("sdf")
+            add("lgSdRoundBox(rectData.pos, rectData.halfSize, lgR)")
         }
 
-        val key = patched.hashCode()
-        val isValid = validatedShaderCache.getOrPut(key) {
-            try {
-                RuntimeShader(patched)
-                true
-            } catch (e: Throwable) {
-                Log.w(TAG, "Skip incompatible shader variant: ${e.message}")
-                false
+        var chosenPatched: String? = null
+        for (sdfExpr in sdfCandidates) {
+            val body = AGSL_REFRACT_BODY.replace("__LG_SDF_EXPR__", sdfExpr)
+            val candidate = buildString(original.length + 2400) {
+                append(original, 0, mainIdx)
+                append(AGSL_HEADER_AND_HELPERS)
+                append('\n')
+                append(original, mainIdx, returnIdx)
+                append('\n')
+                append(body)
+                append('\n')
+                append(original, returnIdx, original.length)
+            }
+            val key = candidate.hashCode()
+            val isValid = validatedShaderCache.getOrPut(key) {
+                try {
+                    RuntimeShader(candidate)
+                    true
+                } catch (e: Throwable) {
+                    Log.w(TAG, "Skip shader candidate ($sdfExpr): ${e.message}")
+                    false
+                }
+            }
+            if (isValid) {
+                chosenPatched = candidate
+                break
             }
         }
-        if (!isValid) return
+        val finalPatched = chosenPatched ?: return
 
         sb.setLength(0)
-        sb.append(patched)
+        sb.append(finalPatched)
     }
 
     private fun hookDrawableShaderUniforms(classLoader: ClassLoader) {
