@@ -38,6 +38,7 @@ class LiquidGlassHook : XposedModule() {
 
         // Star-Island (AstraFlow) glass rim enhancement injected safely right before return
         private const val ISLAND_RET_92 = "return surface * (1.0 - coverage) + half4(coverage);"
+        private const val ISLAND_RET_92_NATIVE = "return mix(surface, color, uEffectAlpha) * coverage;"
         private const val ISLAND_RET_93 = "return half4(color.rgb * uSurfaceColor.a, uSurfaceColor.a);"
 
         private const val ISLAND_HEADER = """
@@ -46,42 +47,52 @@ uniform float4 u_lgParams2;
 """
 
         private const val ISLAND_GLASS_RIM_PATCH = """
-        // [FindN5LiquidGlass] 3D Crystal Glass Rim & Prismatic Specular Bevel for AstraFlow Island
+        // [FindN5LiquidGlass] 3D Crystal Liquid Glass for AstraFlow (collapsed pill + expanded card)
         float lgEdge = max(-d, 0.0);
-        float lgBevel = max(min(u_lgParams.y, min(rectData.halfSize.x, rectData.halfSize.y) * 0.45), 6.0);
+        float lgMinHalf = min(rectData.halfSize.x, rectData.halfSize.y);
+        float lgIsPill = 1.0 - smoothstep(72.0, 132.0, rectData.halfSize.y);
+        float lgBevel = max(min(u_lgParams.y * mix(1.0, 1.15, lgIsPill), lgMinHalf * mix(0.45, 0.72, lgIsPill)), 6.0);
         float lgT = clamp(lgEdge / lgBevel, 0.0, 1.0);
         float lgInvT = 1.0 - lgT;
 
         float2 lgDir = rectData.pos / max(rectData.halfSize, float2(1.0));
         float lgLen = length(lgDir);
         float2 lgN = lgLen > 0.001 ? (lgDir / lgLen) : float2(0.0, -1.0);
-        float2 lgL = normalize(float2(0.62, 0.78));
+        float2 lgL = normalize(float2(0.58, 0.81));
         float lgNdl1 = max(dot(lgN, -lgL), 0.0);
         float lgNdl2 = max(dot(lgN,  lgL), 0.0);
 
-        float lgOuterRim = smoothstep(2.8, 0.0, lgEdge);
-        float lgSharpRim = smoothstep(1.3, 0.0, lgEdge);
-        float lgInnerBand = smoothstep(lgBevel * 0.55, lgBevel * 0.14, lgEdge) * smoothstep(0.6, lgBevel * 0.14, lgEdge);
-        float lgFresnel = pow(lgInvT, 3.0) * 0.22;
+        float lgOuterRim = smoothstep(mix(2.8, 3.6, lgIsPill), 0.0, lgEdge);
+        float lgSharpRim = smoothstep(mix(1.3, 1.6, lgIsPill), 0.0, lgEdge);
+        float lgInnerBand = smoothstep(lgBevel * 0.62, lgBevel * 0.16, lgEdge) * smoothstep(0.6, lgBevel * 0.16, lgEdge);
+        float lgFresnel = pow(lgInvT, mix(3.0, 2.2, lgIsPill)) * mix(0.24, 0.42, lgIsPill);
 
-        float lgSpec = (pow(lgNdl1, 2.0) * lgOuterRim * 0.85 + pow(lgNdl1, 5.5) * lgSharpRim * 0.75
-                      + pow(lgNdl2, 2.6) * lgOuterRim * 0.48 + pow(lgNdl2, 5.0) * lgSharpRim * 0.38
-                      + lgFresnel * (0.40 + 0.60 * lgNdl1)) * uEffectAlpha * u_lgParams.w * u_lgParams2.y;
+        // Subtle curved top-edge glass sheen on collapsed pill
+        float lgTopSheen = lgIsPill * smoothstep(0.15, 0.95, lgDir.y) * pow(lgInvT, 1.5) * 0.28;
 
-        // Chromatic prism tint controlled by Dispersion slider (u_lgParams.z)
-        float lgDispAmt = clamp(u_lgParams.z * 1.4, 0.0, 1.0);
+        float lgSpec = (pow(lgNdl1, 2.0) * lgOuterRim * mix(0.85, 1.05, lgIsPill)
+                      + pow(lgNdl1, 5.0) * lgSharpRim * mix(0.75, 0.95, lgIsPill)
+                      + pow(lgNdl2, 2.5) * lgOuterRim * mix(0.48, 0.66, lgIsPill)
+                      + pow(lgNdl2, 4.8) * lgSharpRim * mix(0.38, 0.52, lgIsPill)
+                      + lgFresnel * (0.42 + 0.58 * lgNdl1)
+                      + lgTopSheen) * max(uEffectAlpha, lgIsPill * 0.85) * u_lgParams.w * u_lgParams2.y;
+
+        // Prismatic chromatic dispersion along curved glass rim (Dispersion slider u_lgParams.z)
+        float lgDispAmt = clamp(u_lgParams.z * mix(1.4, 1.75, lgIsPill), 0.0, 1.0);
         half3 lgPrism = mix(
             half3(1.0),
-            clamp(half3(0.84, 0.96, 1.0) * half(lgNdl1) + half3(1.0, 0.86, 0.98) * half(lgNdl2) + half3(0.95) * half(1.0 - max(lgNdl1, lgNdl2)), half3(0.80), half3(1.10)),
+            clamp(half3(0.78, 0.95, 1.0) * half(lgNdl1) + half3(1.0, 0.82, 0.96) * half(lgNdl2) + half3(0.95) * half(1.0 - max(lgNdl1, lgNdl2)), half3(0.75), half3(1.12)),
             half(lgDispAmt)
         );
 
         half4 lgBaseOut = __ORIG_RET_EXPR__;
-        // Interior opacity controlled by Tint slider (u_lgParams2.x)
-        half lgBodyScale = mix(half(0.55), half(1.0), clamp(half(u_lgParams2.x * 2.2), half(0.0), half(1.0)));
-        half lgAlpha = clamp(lgBaseOut.a * mix(lgBodyScale, half(1.0), half(lgOuterRim)) + half(lgSpec * 0.60), half(0.0), half(1.0));
-        half3 lgRgb = lgBaseOut.rgb * (half(1.0) - half(lgInnerBand * 0.18 * u_lgParams2.y));
-        lgRgb = clamp(lgRgb + lgPrism * half(lgSpec * 0.82), half3(0.0), half3(1.0));
+        // Collapsed pill uses clearer crystal body so cross-window blur shines through vividly
+        half lgMinBody = mix(half(0.55), half(0.34), half(lgIsPill));
+        half lgBodyScale = mix(lgMinBody, half(1.0), clamp(half(u_lgParams2.x * 2.2), half(0.0), half(1.0)));
+        half lgEdgeAlpha = clamp(half(lgOuterRim * 0.85 + lgFresnel * 0.45), half(0.0), half(1.0));
+        half lgAlpha = clamp(lgBaseOut.a * mix(lgBodyScale, half(1.0), lgEdgeAlpha) + half(lgSpec * 0.68), half(0.0), half(1.0));
+        half3 lgRgb = lgBaseOut.rgb * (half(1.0) - half(lgInnerBand * mix(0.18, 0.26, lgIsPill) * u_lgParams2.y));
+        lgRgb = clamp(lgRgb + lgPrism * half(lgSpec * 0.88), half3(0.0), half3(1.0));
         return half4(lgRgb, lgAlpha);
 """
 
@@ -323,23 +334,34 @@ float2 lgCalcNormal(float2 p, float2 b, float r) {
                         return@intercept chain.proceed()
                     }
 
-                    val patched = when {
-                        src.contains(ISLAND_RET_92) -> {
-                            val rep = ISLAND_GLASS_RIM_PATCH.replace(
-                                "__ORIG_RET_EXPR__",
-                                "surface * (1.0 - coverage) + half4(coverage)"
-                            )
-                            ISLAND_HEADER + src.replace(ISLAND_RET_92, rep)
-                        }
-                        src.contains(ISLAND_RET_93) -> {
-                            val rep = ISLAND_GLASS_RIM_PATCH.replace(
-                                "__ORIG_RET_EXPR__",
-                                "half4(color.rgb * uSurfaceColor.a, uSurfaceColor.a)"
-                            )
-                            ISLAND_HEADER + src.replace(ISLAND_RET_93, rep)
-                        }
-                        else -> null
-                    } ?: return@intercept chain.proceed()
+                    var patched = src
+                    var hit = false
+                    if (patched.contains(ISLAND_RET_92)) {
+                        val rep = ISLAND_GLASS_RIM_PATCH.replace(
+                            "__ORIG_RET_EXPR__",
+                            "surface * (1.0 - coverage) + half4(coverage)"
+                        )
+                        patched = patched.replace(ISLAND_RET_92, rep)
+                        hit = true
+                    }
+                    if (patched.contains(ISLAND_RET_92_NATIVE)) {
+                        val rep = ISLAND_GLASS_RIM_PATCH.replace(
+                            "__ORIG_RET_EXPR__",
+                            "mix(surface, color, uEffectAlpha) * coverage"
+                        )
+                        patched = patched.replace(ISLAND_RET_92_NATIVE, rep)
+                        hit = true
+                    }
+                    if (patched.contains(ISLAND_RET_93)) {
+                        val rep = ISLAND_GLASS_RIM_PATCH.replace(
+                            "__ORIG_RET_EXPR__",
+                            "half4(color.rgb * uSurfaceColor.a, uSurfaceColor.a)"
+                        )
+                        patched = patched.replace(ISLAND_RET_93, rep)
+                        hit = true
+                    }
+                    if (!hit) return@intercept chain.proceed()
+                    patched = ISLAND_HEADER + patched
 
                     try {
                         val res = chain.proceed(arrayOf(patched))
