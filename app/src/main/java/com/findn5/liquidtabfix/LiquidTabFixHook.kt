@@ -175,7 +175,7 @@ class LiquidTabFixHook : XposedModule() {
                     res
                 }
 
-            logInfo("Loaded v1.0.13 for $pkg (userId=$userId)")
+            logInfo("Loaded v1.0.14 for $pkg (userId=$userId)")
         } catch (t: Throwable) {
             logInfo("Failed to hook $pkg: ${t.message}")
         }
@@ -183,9 +183,11 @@ class LiquidTabFixHook : XposedModule() {
 
     // -------------------------------------------------------------------------
     // Fix Bilibili 9.24.0 bottom indicator snap-back to index 0:
-    // Hook GlassHostLayout.resolveSelectedFromViewState() directly (the single
-    // chokepoint above both confirmCommittedSelection & resolveSelectedIndex)
-    // and track the user's tapped/dragged slot + HomePagerConstraintLayout visibility.
+    // Bilibili 9.24.0's inner Home ViewPager makes LiquidTab's resolveSelectedIndex()
+    // always return the inner pager index (0), overriding the real bottom tab.
+    // Hook GlassHostLayout.performNavigationSelectionNow(int) (covers both tap & drag)
+    // and override GlassHostLayout.resolveSelectedFromViewState() to return the
+    // tracked bottom tab index directly.
     // -------------------------------------------------------------------------
     private fun hookBiliNavStateSelection(glassHost: View) {
         if (!biliNavStateHooked.compareAndSet(false, true)) return
@@ -194,7 +196,28 @@ class LiquidTabFixHook : XposedModule() {
             val cl = hostCls.classLoader ?: return
             val navCls = Class.forName(BILI_NAV_STATE_CLASS, false, cl)
 
-            // Record tapped/dragged slot from BilibiliNavigationState callbacks
+            // 1. Hook GlassHostLayout.performNavigationSelectionNow(int) - exact target tab for both tap & drag!
+            for (m in hostCls.declaredMethods) {
+                if (m.name == "performNavigationSelectionNow" &&
+                    m.parameterTypes.size == 1 &&
+                    m.parameterTypes[0] == Int::class.javaPrimitiveType
+                ) {
+                    hook(m)
+                        .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                        .intercept { chain ->
+                            val idx = (chain.getArg(0) as? Int) ?: -1
+                            if (idx in 0..4 && idx != 2) {
+                                if (lastBiliTabIndex != idx) {
+                                    lastBiliTabIndex = idx
+                                    logInfo("Bili tab selected (performNavigationSelectionNow): $idx")
+                                }
+                            }
+                            chain.proceed()
+                        }
+                }
+            }
+
+            // 2. Also track BilibiliNavigationState callbacks & system back -> reset to 0
             for (m in navCls.declaredMethods) {
                 if (m.name == "onNavigationSelectionRequested" || m.name == "onNavigationTabSwitched") {
                     hook(m)
@@ -216,10 +239,21 @@ class LiquidTabFixHook : XposedModule() {
                             }
                             chain.proceed()
                         }
+                } else if (m.name == "handleSystemBack") {
+                    hook(m)
+                        .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                        .intercept { chain ->
+                            val handled = chain.proceed()
+                            if (lastBiliTabIndex != 0) {
+                                lastBiliTabIndex = 0
+                                logInfo("Bili tab reset to 0 on handleSystemBack")
+                            }
+                            handled
+                        }
                 }
             }
 
-            // Also record slot from GlassHostLayout.dispatchTouchEvent ACTION_UP X coordinate
+            // 3. Fallback: record slot from GlassHostLayout.dispatchTouchEvent ACTION_UP X coordinate
             val dispatchTouch = hostCls.getDeclaredMethod("dispatchTouchEvent", MotionEvent::class.java)
             hook(dispatchTouch)
                 .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
@@ -235,30 +269,16 @@ class LiquidTabFixHook : XposedModule() {
                     chain.proceed()
                 }
 
-            // Override GlassHostLayout.resolveSelectedFromViewState() directly!
+            // 4. Override GlassHostLayout.resolveSelectedFromViewState() directly with tracked tab!
             val resolveFromView = hostCls.getDeclaredMethod("resolveSelectedFromViewState")
             hook(resolveFromView)
                 .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                 .intercept { chain ->
-                    val orig = chain.proceed() as? Int
-                    val host = chain.thisObject as? View
-                    if (host != null) {
-                        val root = host.rootView
-                        val homePageId = host.resources.getIdentifier("primary_multi_page_layout", "id", BILI_PKG)
-                        val homePage = if (homePageId != 0) root?.findViewById<View>(homePageId) else null
-                        if (homePage != null && homePage.isShown) {
-                            lastBiliTabIndex = 0
-                            return@intercept 0
-                        }
-                        val tracked = lastBiliTabIndex
-                        if (tracked != 0 && (orig == null || orig == 0)) {
-                            return@intercept tracked
-                        }
-                    }
-                    orig
+                    chain.proceed()
+                    lastBiliTabIndex
                 }
 
-            logInfo("Hooked GlassHostLayout.resolveSelectedFromViewState + touch slot tracker")
+            logInfo("Hooked GlassHostLayout.resolveSelectedFromViewState + performNavigationSelectionNow (v1.0.14)")
         } catch (t: Throwable) {
             biliNavStateHooked.set(false)
             logInfo("Failed to hook GlassHostLayout selection: ${t.message}")
