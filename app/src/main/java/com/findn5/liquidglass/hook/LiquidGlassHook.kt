@@ -763,7 +763,15 @@ float2 lgCalcNormal(float2 p, float2 b, float r) {
             val getTheme = cfgCls.getDeclaredMethod("getTheme")
             safeHook(getTheme) { materialTheme }
 
-            Log.i(TAG, "Hooked OplusIconConfig in SystemUI to THEME_MATERIAL ($materialTheme)")
+            val setArtPlusOn = cfgCls.getDeclaredMethod("setArtPlusOn", Boolean::class.javaPrimitiveType)
+            safeHook(setArtPlusOn) { chain ->
+                chain.proceed(arrayOf(true))
+            }
+
+            val isArtPlusOn = cfgCls.getDeclaredMethod("isArtPlusOn")
+            safeHook(isArtPlusOn) { true }
+
+            Log.i(TAG, "Hooked OplusIconConfig in SystemUI to THEME_MATERIAL ($materialTheme) + ArtPlusOn=true")
         } catch (t: Throwable) {
             Log.w(TAG, "hookSystemUiMaterialIcons failed: ${t.message}")
         }
