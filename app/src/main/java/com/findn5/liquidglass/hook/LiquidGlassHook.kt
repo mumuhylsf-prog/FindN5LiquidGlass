@@ -252,6 +252,8 @@ float2 lgCalcNormal(float2 p, float2 b, float r) {
         if (pkg == "com.android.systemui") {
             hookAstraFlowIslandRim()
             hookKeepBlurInPowerSave()
+            hookHideFullscreenThreeDots(cl)
+            hookSystemUiMaterialIcons()
         } else if (pkg == "com.android.launcher") {
             hookLauncherTaskbarGlass(cl)
         }
@@ -682,6 +684,88 @@ float2 lgCalcNormal(float2 p, float2 b, float r) {
             Log.i(TAG, "Hooked CrossWindowBlurListeners to keep blur enabled in Power Save Mode")
         } catch (t: Throwable) {
             Log.w(TAG, "hookKeepBlurInPowerSave failed: ${t.message}")
+        }
+    }
+
+    /**
+     * Hide ColorOS unfolded fullscreen & split-screen top 3-dot handle (mCaptionHandle)
+     * so it doesn't bleed through the translucent Star-Island glass pill, while keeping
+     * floating-window handles untouched.
+     */
+    private fun hookHideFullscreenThreeDots(classLoader: ClassLoader) {
+        val clazz = loadClassOrNull(
+            classLoader,
+            "com.android.wm.shell.windowdecor.viewholder.FullscreenCaptionHandleViewHolder"
+        ) ?: return
+        try {
+            val handleField = clazz.getDeclaredField("mCaptionHandle").apply { isAccessible = true }
+            val hideHandle: (Any?) -> Unit = { holder ->
+                try {
+                    val v = if (holder != null) handleField.get(holder) as? android.view.View else null
+                    if (v != null) {
+                        v.alpha = 0f
+                        v.visibility = android.view.View.INVISIBLE
+                    }
+                } catch (_: Throwable) {
+                }
+            }
+
+            for (ctor in clazz.declaredConstructors) {
+                try {
+                    hook(ctor)
+                        .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                        .intercept { chain ->
+                            val res = chain.proceed()
+                            hideHandle(chain.thisObject)
+                            res
+                        }
+                } catch (_: Throwable) {
+                }
+            }
+
+            val targetMethods = setOf(
+                "updateFullscreenTaskIndicatorVisibility",
+                "showEnterAnimIfNeed",
+                "showSplitHintAnim",
+                "startHandleViewAnimator",
+                "bindData"
+            )
+            for (m in clazz.declaredMethods) {
+                if (m.name in targetMethods) {
+                    safeHook(m) { chain ->
+                        val res = chain.proceed()
+                        hideHandle(chain.thisObject)
+                        res
+                    }
+                }
+            }
+            Log.i(TAG, "Hooked FullscreenCaptionHandleViewHolder to hide fullscreen/split 3-dot handle")
+        } catch (t: Throwable) {
+            Log.w(TAG, "hookHideFullscreenThreeDots failed: ${t.message}")
+        }
+    }
+
+    /**
+     * Force ColorOS UX icon theme to THEME_MATERIAL ("材料") ONLY inside com.android.systemui
+     * (so Star-Island / AstraFlow uses Material icons while com.android.launcher keeps "彩昼").
+     */
+    private fun hookSystemUiMaterialIcons() {
+        try {
+            val themeCls = Class.forName("android.app.OplusUxIconConstants\$IconTheme")
+            val materialTheme = themeCls.getField("THEME_MATERIAL").getInt(null)
+            val cfgCls = Class.forName("android.app.OplusIconConfig")
+
+            val setTheme = cfgCls.getDeclaredMethod("setTheme", Int::class.javaPrimitiveType)
+            safeHook(setTheme) { chain ->
+                chain.proceed(arrayOf(materialTheme))
+            }
+
+            val getTheme = cfgCls.getDeclaredMethod("getTheme")
+            safeHook(getTheme) { materialTheme }
+
+            Log.i(TAG, "Hooked OplusIconConfig in SystemUI to THEME_MATERIAL ($materialTheme)")
+        } catch (t: Throwable) {
+            Log.w(TAG, "hookSystemUiMaterialIcons failed: ${t.message}")
         }
     }
 
