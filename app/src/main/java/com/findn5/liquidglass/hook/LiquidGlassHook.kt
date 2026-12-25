@@ -238,6 +238,7 @@ float2 lgCalcNormal(float2 p, float2 b, float r) {
         hookDrawableShaderUniforms(cl)
         if (pkg == "com.android.systemui") {
             hookAstraFlowIslandRim()
+            hookKeepBlurInPowerSave()
         } else if (pkg == "com.android.launcher") {
             hookLauncherTaskbarGlass(cl)
         }
@@ -616,6 +617,33 @@ float2 lgCalcNormal(float2 p, float2 b, float r) {
                 }
             }
             Log.i(TAG, "Hooked Launcher agsl.b uniforms")
+        }
+    }
+
+    /**
+     * Keep cross-window blur enabled in SystemUI (including AstraFlow / Star-Island)
+     * even when Android Power Save Mode (low_power=1) is enabled.
+     */
+    private fun hookKeepBlurInPowerSave() {
+        try {
+            val clazz = Class.forName("android.view.CrossWindowBlurListeners")
+            val isEnabled = clazz.getDeclaredMethod("isCrossWindowBlurEnabled")
+            safeHook(isEnabled) { true }
+            for (m in clazz.declaredMethods) {
+                if (m.name.startsWith("notifyListener") &&
+                    m.parameterTypes.lastOrNull() == Boolean::class.javaPrimitiveType
+                ) {
+                    val boolIdx = m.parameterTypes.size - 1
+                    safeHook(m) { chain ->
+                        val newArgs = chain.args.toTypedArray()
+                        newArgs[boolIdx] = true
+                        chain.proceed(newArgs)
+                    }
+                }
+            }
+            Log.i(TAG, "Hooked CrossWindowBlurListeners to keep blur enabled in Power Save Mode")
+        } catch (t: Throwable) {
+            Log.w(TAG, "hookKeepBlurInPowerSave failed: ${t.message}")
         }
     }
 
