@@ -7,6 +7,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ColorFilter
 import android.graphics.LinearGradient
+import android.graphics.Outline
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PixelFormat
@@ -24,6 +25,7 @@ import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.ViewOutlineProvider
 import android.view.ViewTreeObserver
 import android.view.WindowInsets
 import android.widget.ImageView
@@ -47,6 +49,9 @@ class LiquidTabFixHook : XposedModule() {
         private const val BILI_PKG = "tv.danmaku.bili"
         private const val BILI_MAIN_ACTIVITY = "tv.danmaku.bili.MainActivityV2"
         private const val BILI_STORY_ACTIVITY = "com.bilibili.video.story.StoryVideoActivity"
+
+        private const val AMAP_PKG = "com.autonavi.minimap"
+        private const val AMAP_LITE_TAB_BAR_CLASS = "com.autonavi.bundle.uitemplate.tab.LiteTabBar"
 
         private const val GLASS_HOST_CLASS = "io.github.offlineglass.hook.GlassHostLayout"
         private const val BILI_NAV_STATE_CLASS =
@@ -192,7 +197,7 @@ class LiquidTabFixHook : XposedModule() {
     override fun onPackageReady(param: XposedModuleInterface.PackageReadyParam) {
         val pkg = param.packageName
         if (!param.isFirstPackage) return
-        if (pkg != XHS_PKG && pkg != BILI_PKG) return
+        if (pkg != XHS_PKG && pkg != BILI_PKG && pkg != AMAP_PKG) return
 
         val userId = Process.myUid() / 100000
         val isPrimaryUser = (userId == 0)
@@ -204,8 +209,8 @@ class LiquidTabFixHook : XposedModule() {
                 hookBiliNativeTabLambda(param.classLoader)
             }
 
-            // 1. Synchronous catch on View.onAttachedToWindow for Bilibili Overlay & GlassHostLayout
-            if (pkg == BILI_PKG) {
+            // 1. Synchronous catch on View.onAttachedToWindow for Bilibili Overlay & GlassHostLayout, and Amap GlassHostLayout
+            if (pkg == BILI_PKG || pkg == AMAP_PKG) {
                 val onAttached = View::class.java.getDeclaredMethod("onAttachedToWindow")
                 hook(onAttached)
                     .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
@@ -213,15 +218,19 @@ class LiquidTabFixHook : XposedModule() {
                         val v = chain.thisObject as? View
                         if (v != null) {
                             val cname = v.javaClass.name
-                            if (cname == BILI_TOP_OVERLAY_CLASS) {
-                                if (isPrimaryUser) {
-                                    disableBiliTopOverlayAndSession(v)
-                                } else if (isDualUser) {
-                                    shieldDualOverlayTouch(v)
-                                    hookDualBiliSessionSingleRowBridge(v)
+                            if (pkg == BILI_PKG) {
+                                if (cname == BILI_TOP_OVERLAY_CLASS) {
+                                    if (isPrimaryUser) {
+                                        disableBiliTopOverlayAndSession(v)
+                                    } else if (isDualUser) {
+                                        shieldDualOverlayTouch(v)
+                                        hookDualBiliSessionSingleRowBridge(v)
+                                    }
+                                } else if (cname == GLASS_HOST_CLASS) {
+                                    hookBiliNavStateSelection(v)
                                 }
-                            } else if (cname == GLASS_HOST_CLASS) {
-                                hookBiliNavStateSelection(v)
+                            } else if (pkg == AMAP_PKG && cname == GLASS_HOST_CLASS) {
+                                attachAmapGlassClipFix(v)
                             }
                         }
                         chain.proceed()
@@ -243,12 +252,14 @@ class LiquidTabFixHook : XposedModule() {
                             attachBiliStoryFix(act)
                         } else if (pkg == BILI_PKG && clsName == BILI_MAIN_ACTIVITY) {
                             ensureBiliGlassHooks(act, isPrimaryUser, isDualUser)
+                        } else if (pkg == AMAP_PKG) {
+                            ensureAmapGlassClipFix(act)
                         }
                     }
                     res
                 }
 
-            logInfo("Loaded v1.0.20 for $pkg (userId=$userId)")
+            logInfo("Loaded v1.0.21 for $pkg (userId=$userId)")
         } catch (t: Throwable) {
             logInfo("Failed to hook $pkg: ${t.message}")
         }
@@ -303,6 +314,74 @@ class LiquidTabFixHook : XposedModule() {
             logInfo("Bili native w8l.invoke($index) failed: ${t.javaClass.simpleName}: ${t.message}")
             false
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // Amap (com.autonavi.minimap): Clip GlassHostLayout to its own rounded pill
+    // outline (without altering layoutParams.width) to eliminate right-edge
+    // overflow/refraction ghosting on foldable outer & inner screens, and ensure
+    // hidden native LiteTabBar stays at alpha=0f.
+    // -------------------------------------------------------------------------
+    private val clippedAmapHosts = Collections.newSetFromMap(WeakHashMap<View, Boolean>())
+
+    private fun ensureAmapGlassClipFix(activity: Activity) {
+        val decor = activity.window?.decorView ?: return
+        val scan = Runnable {
+            try {
+                visitAllByClassName(decor, GLASS_HOST_CLASS) { host ->
+                    attachAmapGlassClipFix(host)
+                }
+            } catch (_: Throwable) {
+            }
+        }
+        decor.post(scan)
+        decor.postDelayed(scan, 600L)
+        decor.postDelayed(scan, 1800L)
+    }
+
+    private fun attachAmapGlassClipFix(host: View) {
+        if (!clippedAmapHosts.add(host)) return
+        val applyClip = Runnable {
+            try {
+                if (host.width <= 0 || host.height <= 0) return@Runnable
+                host.outlineProvider = object : ViewOutlineProvider() {
+                    override fun getOutline(view: View, outline: Outline) {
+                        val w = view.width
+                        val h = view.height
+                        if (w > 0 && h > 0) {
+                            outline.setRoundRect(0, 0, w, h, h * 0.5f)
+                        }
+                    }
+                }
+                host.clipToOutline = true
+                if (host is ViewGroup) {
+                    host.clipChildren = true
+                    host.clipToPadding = false
+                }
+                // Log diagnostics + ensure native LiteTabBar alpha is 0 when glass host is shown
+                val root = host.rootView
+                var liteInfo = "none"
+                if (root != null) {
+                    visitAllByClassName(root, AMAP_LITE_TAB_BAR_CLASS) { lite ->
+                        liteInfo = "${lite.left},${lite.top}-${lite.right},${lite.bottom} a=${lite.alpha} vis=${lite.visibility}"
+                        if (host.isShown && host.alpha > 0.5f && lite.alpha > 0f) {
+                            lite.alpha = 0f
+                        }
+                    }
+                }
+                logInfo(
+                    "Amap GlassHostLayout clipped [${host.left},${host.top}-${host.right},${host.bottom}] " +
+                        "w=${host.width} h=${host.height} lite=[$liteInfo]"
+                )
+            } catch (t: Throwable) {
+                logInfo("Amap clip fix error: ${t.message}")
+            }
+        }
+        host.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            host.post(applyClip)
+        }
+        host.post(applyClip)
+        host.postDelayed(applyClip, 500L)
     }
 
     // Fallback scanner on MainActivityV2.onResume so we never miss GlassHostLayout / Overlay
