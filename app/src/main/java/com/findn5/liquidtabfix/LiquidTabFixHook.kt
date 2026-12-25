@@ -113,6 +113,9 @@ class LiquidTabFixHook : XposedModule() {
     private val biliSessionHooked = AtomicBoolean(false)
     private val biliOverlayTouchShielded = AtomicBoolean(false)
     private val biliNavStateHooked = AtomicBoolean(false)
+    private val biliNativeTabHooked = AtomicBoolean(false)
+    @Volatile
+    private var latestBiliTabClickLambda: WeakReference<Any>? = null
     @Volatile
     private var lastBiliTabIndex: Int = 0
 
@@ -134,6 +137,11 @@ class LiquidTabFixHook : XposedModule() {
         val isDualUser = (userId == 999)
 
         try {
+            // 0. Hook Bilibili 9.24.0 native Compose bottom-tab click lambda (w8l)
+            if (pkg == BILI_PKG) {
+                hookBiliNativeTabLambda(param.classLoader)
+            }
+
             // 1. Synchronous catch on View.onAttachedToWindow for Bilibili Overlay & GlassHostLayout
             if (pkg == BILI_PKG) {
                 val onAttached = View::class.java.getDeclaredMethod("onAttachedToWindow")
@@ -180,9 +188,60 @@ class LiquidTabFixHook : XposedModule() {
                     res
                 }
 
-            logInfo("Loaded v1.0.16 for $pkg (userId=$userId)")
+            logInfo("Loaded v1.0.17 for $pkg (userId=$userId)")
         } catch (t: Throwable) {
             logInfo("Failed to hook $pkg: ${t.message}")
+        }
+    }
+
+    // Hook Bilibili 9.24.0's BottomTabComponent onTabClick lambda (w8l):
+    //   w8l.<init>(tabs: List, garbUi: a9l, selectedIndex: Int, component: BottomTabComponent)
+    // Capturing this gives us BOTH:
+    //   1) Bilibili's TRUE live selectedIndex (even after system Back)
+    //   2) Direct native tab switch via w8l.invoke(Integer.valueOf(index)) -> HomeFrameViewModel.F1(t8l(index))
+    private fun hookBiliNativeTabLambda(appClassLoader: ClassLoader) {
+        if (!biliNativeTabHooked.compareAndSet(false, true)) return
+        try {
+            val lambdaCls = Class.forName("w8l", false, appClassLoader)
+            val ctor = lambdaCls.declaredConstructors.firstOrNull { c ->
+                c.parameterTypes.size == 4 &&
+                    c.parameterTypes[2] == Int::class.javaPrimitiveType &&
+                    c.parameterTypes[3].name == "tv.danmaku.bili.home.components.bottomtab.BottomTabComponent"
+            }
+            if (ctor == null) {
+                logInfo("Bili native tab lambda w8l ctor signature mismatch")
+                return
+            }
+            hook(ctor)
+                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                .intercept { chain ->
+                    val res = chain.proceed()
+                    val inst = chain.thisObject
+                    if (inst != null) {
+                        latestBiliTabClickLambda = WeakReference(inst)
+                        val sel = (chain.getArg(2) as? Int) ?: -1
+                        if (sel in 0..4) {
+                            lastBiliTabIndex = sel
+                        }
+                    }
+                    res
+                }
+            logInfo("Hooked Bilibili native tab lambda w8l.<init> (v1.0.17)")
+        } catch (t: Throwable) {
+            logInfo("Failed to hook Bilibili w8l: ${t.javaClass.simpleName}: ${t.message}")
+        }
+    }
+
+    private fun invokeBiliNativeTabClick(index: Int): Boolean {
+        val lambda = latestBiliTabClickLambda?.get() ?: return false
+        return try {
+            val invokeMethod = lambda.javaClass.getMethod("invoke", Any::class.java)
+            invokeMethod.invoke(lambda, Integer.valueOf(index))
+            logInfo("Bili native w8l.invoke($index) OK")
+            true
+        } catch (t: Throwable) {
+            logInfo("Bili native w8l.invoke($index) failed: ${t.javaClass.simpleName}: ${t.message}")
+            false
         }
     }
 
@@ -307,7 +366,7 @@ class LiquidTabFixHook : XposedModule() {
                     lastBiliTabIndex
                 }
 
-            logInfo("Hooked Bilibili dispatchNativeTouch (Compose Semantics) + resolveSelectedFromViewState (v1.0.16)")
+            logInfo("Hooked Bilibili dispatchNativeTouch (native w8l.invoke) + resolveSelectedFromViewState (v1.0.17)")
         } catch (t: Throwable) {
             biliNavStateHooked.set(false)
             logInfo("Failed to hook GlassHostLayout selection: ${t.message}")
@@ -503,7 +562,12 @@ class LiquidTabFixHook : XposedModule() {
     }
 
     private fun dispatchComposeTabClick(source: ViewGroup, index: Int, count: Int): Boolean {
-        // 1. Primary: invoke Compose Semantics OnClick directly (bypasses touch interception & alpha=0)
+        // 1. Primary: directly invoke Bilibili 9.24.0's native Compose onTabClick lambda (w8l)
+        if (invokeBiliNativeTabClick(index)) {
+            return true
+        }
+
+        // 2. Secondary: try Compose Semantics OnClick directly
         if (tryInvokeComposeSemanticsClick(source, index, count)) {
             return true
         }
