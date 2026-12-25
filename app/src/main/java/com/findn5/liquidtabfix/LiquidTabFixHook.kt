@@ -21,6 +21,7 @@ import android.os.Build
 import android.os.Process
 import android.os.SystemClock
 import android.util.Log
+import android.view.Gravity
 import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.View
@@ -259,7 +260,7 @@ class LiquidTabFixHook : XposedModule() {
                     res
                 }
 
-            logInfo("Loaded v1.0.21 for $pkg (userId=$userId)")
+            logInfo("Loaded v1.0.22 for $pkg (userId=$userId)")
         } catch (t: Throwable) {
             logInfo("Failed to hook $pkg: ${t.message}")
         }
@@ -343,6 +344,50 @@ class LiquidTabFixHook : XposedModule() {
         if (!clippedAmapHosts.add(host)) return
         val applyClip = Runnable {
             try {
+                val root = host.rootView ?: return@Runnable
+                val rootW = root.width
+                if (rootW <= 0) return@Runnable
+
+                // Find native LiteTabBar & ensure its alpha stays 0 when GlassHostLayout is visible
+                var liteBar: View? = null
+                visitAllByClassName(root, AMAP_LITE_TAB_BAR_CLASS) { lite ->
+                    liteBar = lite
+                    if (host.isShown && host.alpha > 0.5f && lite.alpha > 0f) {
+                        lite.alpha = 0f
+                    }
+                }
+
+                // Sync GlassHostLayout width & horizontal alignment with LiteTabBar across fold/unfold
+                val lite = liteBar
+                val lp = host.layoutParams
+                if (lite != null && lite.width > 300 && lp is android.widget.FrameLayout.LayoutParams) {
+                    val isUnfolded = rootW >= 1600
+                    val targetW: Int
+                    val targetLeftMargin: Int
+                    val targetGravity: Int
+                    if (isUnfolded && lite.width < rootW - 300) {
+                        // Unfolded split card: left-align GlassHostLayout inside LiteTabBar's card bounds
+                        val inset = 22
+                        targetW = (lite.width - inset * 2).coerceAtLeast(400)
+                        targetLeftMargin = (lite.left + inset).coerceAtLeast(0)
+                        targetGravity = Gravity.BOTTOM or Gravity.START
+                    } else {
+                        // Folded outer screen: restore symmetric centered pill
+                        val outerInset = ((rootW - 1010) / 2).coerceIn(48, 80)
+                        targetW = (rootW - outerInset * 2).coerceAtLeast(400)
+                        targetLeftMargin = 0
+                        targetGravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+                    }
+                    if (lp.width != targetW || lp.leftMargin != targetLeftMargin || lp.gravity != targetGravity) {
+                        lp.width = targetW
+                        lp.leftMargin = targetLeftMargin
+                        lp.rightMargin = 0
+                        lp.gravity = targetGravity
+                        host.layoutParams = lp
+                        host.requestLayout()
+                    }
+                }
+
                 if (host.width <= 0 || host.height <= 0) return@Runnable
                 host.outlineProvider = object : ViewOutlineProvider() {
                     override fun getOutline(view: View, outline: Outline) {
@@ -358,23 +403,15 @@ class LiquidTabFixHook : XposedModule() {
                     host.clipChildren = true
                     host.clipToPadding = false
                 }
-                // Log diagnostics + ensure native LiteTabBar alpha is 0 when glass host is shown
-                val root = host.rootView
-                var liteInfo = "none"
-                if (root != null) {
-                    visitAllByClassName(root, AMAP_LITE_TAB_BAR_CLASS) { lite ->
-                        liteInfo = "${lite.left},${lite.top}-${lite.right},${lite.bottom} a=${lite.alpha} vis=${lite.visibility}"
-                        if (host.isShown && host.alpha > 0.5f && lite.alpha > 0f) {
-                            lite.alpha = 0f
-                        }
-                    }
-                }
+                val liteInfo = lite?.let {
+                    "${it.left},${it.top}-${it.right},${it.bottom} a=${it.alpha}"
+                } ?: "none"
                 logInfo(
-                    "Amap GlassHostLayout clipped [${host.left},${host.top}-${host.right},${host.bottom}] " +
-                        "w=${host.width} h=${host.height} lite=[$liteInfo]"
+                    "Amap GlassHostLayout synced [${host.left},${host.top}-${host.right},${host.bottom}] " +
+                        "w=${host.width} h=${host.height} rootW=$rootW lite=[$liteInfo]"
                 )
             } catch (t: Throwable) {
-                logInfo("Amap clip fix error: ${t.message}")
+                logInfo("Amap clip/width fix error: ${t.message}")
             }
         }
         host.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->

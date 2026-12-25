@@ -17,7 +17,7 @@ class MainActivity : Activity() {
         }
 
         val title = TextView(this).apply {
-            text = "LiquidTab 优化补丁 v1.0.21"
+            text = "LiquidTab 优化补丁 v1.0.22"
             textSize = 22f
         }
 
