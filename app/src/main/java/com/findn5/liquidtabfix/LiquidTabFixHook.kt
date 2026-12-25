@@ -37,6 +37,7 @@ class LiquidTabFixHook : XposedModule() {
         private const val XHS_INDEX_ACTIVITY = "com.xingin.xhs.index.v2.IndexActivityV2"
         private const val XHS_HOME_TAB_CLASS = "com.xingin.xhs.homepage.tabbar.view.HomeTabLayout"
 
+        private const val SYSTEMUI_PKG = "com.android.systemui"
         private const val BILI_PKG = "tv.danmaku.bili"
         private const val BILI_MAIN_ACTIVITY = "tv.danmaku.bili.MainActivityV2"
         private const val BILI_STORY_ACTIVITY = "com.bilibili.video.story.StoryVideoActivity"
@@ -111,7 +112,8 @@ class LiquidTabFixHook : XposedModule() {
     private val biliSessionHooked = AtomicBoolean(false)
     private val biliOverlayTouchShielded = AtomicBoolean(false)
     private val biliNavStateHooked = AtomicBoolean(false)
-    private val trackedBiliTab = Collections.synchronizedMap(WeakHashMap<Any, Int>())
+    @Volatile
+    private var lastBiliTabIndex: Int = 0
 
     private fun logInfo(msg: String) {
         try {
@@ -123,8 +125,15 @@ class LiquidTabFixHook : XposedModule() {
 
     override fun onPackageReady(param: XposedModuleInterface.PackageReadyParam) {
         val pkg = param.packageName
-        if (pkg != XHS_PKG && pkg != BILI_PKG) return
         if (!param.isFirstPackage) return
+
+        // SystemUI: keep CrossWindowBlurEnabled=true even in Power Save Mode (fixes Star-Island turning black)
+        if (pkg == SYSTEMUI_PKG) {
+            hookSystemUiKeepBlurInPowerSave()
+            return
+        }
+
+        if (pkg != XHS_PKG && pkg != BILI_PKG) return
 
         val userId = Process.myUid() / 100000
         val isPrimaryUser = (userId == 0)
@@ -174,107 +183,110 @@ class LiquidTabFixHook : XposedModule() {
                     res
                 }
 
-            logInfo("Loaded v1.0.11 for $pkg (userId=$userId)")
+            logInfo("Loaded v1.0.12 for $pkg (userId=$userId)")
         } catch (t: Throwable) {
             logInfo("Failed to hook $pkg: ${t.message}")
         }
     }
 
     // -------------------------------------------------------------------------
+    // SystemUI: Keep CrossWindowBlurEnabled=true even when Power Save Mode is ON
+    // so AstraFlow (Star-Island) never degrades to solid black in low battery
+    // -------------------------------------------------------------------------
+    private fun hookSystemUiKeepBlurInPowerSave() {
+        try {
+            val cwbCls = Class.forName("android.view.CrossWindowBlurListeners")
+            val isEnabled = cwbCls.getDeclaredMethod("isCrossWindowBlurEnabled")
+            hook(isEnabled)
+                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                .intercept { true }
+            logInfo("Loaded v1.0.12 for com.android.systemui: CrossWindowBlurEnabled forced true (survives Power Save Mode)")
+        } catch (t: Throwable) {
+            logInfo("Failed to hook CrossWindowBlurListeners: ${t.message}")
+        }
+    }
+
+    // -------------------------------------------------------------------------
     // Fix Bilibili 9.24.0 bottom indicator snap-back to index 0:
-    // Bilibili 9.24.0 uses HomeFrameFragment instead of an outer ViewPager,
-    // so LiquidTab's BilibiliNavigationState.resolveSelectedIndex reads 0 from
-    // an inner ViewPager. Track the selected tab & cross-check home page visibility.
+    // Hook GlassHostLayout.resolveSelectedFromViewState() directly (the single
+    // chokepoint above both confirmCommittedSelection & resolveSelectedIndex)
+    // and track the user's tapped/dragged slot + HomePagerConstraintLayout visibility.
     // -------------------------------------------------------------------------
     private fun hookBiliNavStateSelection(glassHost: View) {
         if (!biliNavStateHooked.compareAndSet(false, true)) return
         try {
-            val cl = glassHost.javaClass.classLoader ?: return
+            val hostCls = glassHost.javaClass
+            val cl = hostCls.classLoader ?: return
             val navCls = Class.forName(BILI_NAV_STATE_CLASS, false, cl)
 
-            val onReq = navCls.getDeclaredMethod(
-                "onNavigationSelectionRequested",
-                Int::class.javaPrimitiveType,
-                Int::class.javaPrimitiveType,
-                Long::class.javaPrimitiveType
-            )
-            hook(onReq)
+            // Record tapped/dragged slot from BilibiliNavigationState callbacks
+            for (m in navCls.declaredMethods) {
+                if (m.name == "onNavigationSelectionRequested" || m.name == "onNavigationTabSwitched") {
+                    hook(m)
+                        .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                        .intercept { chain ->
+                            val idx = (chain.getArg(0) as? Int) ?: -1
+                            if (idx in 0..4 && idx != 2) {
+                                lastBiliTabIndex = idx
+                            }
+                            chain.proceed()
+                        }
+                } else if (m.name == "performTap" && m.parameterTypes.size == 4) {
+                    hook(m)
+                        .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                        .intercept { chain ->
+                            val idx = (chain.getArg(2) as? Int) ?: -1
+                            if (idx in 0..4 && idx != 2) {
+                                lastBiliTabIndex = idx
+                            }
+                            chain.proceed()
+                        }
+                }
+            }
+
+            // Also record slot from GlassHostLayout.dispatchTouchEvent ACTION_UP X coordinate
+            val dispatchTouch = hostCls.getDeclaredMethod("dispatchTouchEvent", MotionEvent::class.java)
+            hook(dispatchTouch)
                 .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                 .intercept { chain ->
-                    val state = chain.thisObject
-                    val idx = (chain.getArg(0) as? Int) ?: -1
-                    if (state != null && idx >= 0 && idx != 2) {
-                        trackedBiliTab[state] = idx
+                    val host = chain.thisObject as? View
+                    val ev = chain.getArg(0) as? MotionEvent
+                    if (host != null && ev != null && ev.actionMasked == MotionEvent.ACTION_UP && host.width > 0) {
+                        val slot = ((ev.x / host.width.toFloat()) * 5f).toInt().coerceIn(0, 4)
+                        if (slot != 2) {
+                            lastBiliTabIndex = slot
+                        }
                     }
                     chain.proceed()
                 }
 
-            val onSwitched = navCls.getDeclaredMethod(
-                "onNavigationTabSwitched",
-                Int::class.javaPrimitiveType,
-                Int::class.javaPrimitiveType,
-                Long::class.javaPrimitiveType
-            )
-            hook(onSwitched)
-                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
-                .intercept { chain ->
-                    val state = chain.thisObject
-                    val idx = (chain.getArg(0) as? Int) ?: -1
-                    if (state != null && idx >= 0 && idx != 2) {
-                        trackedBiliTab[state] = idx
-                    }
-                    chain.proceed()
-                }
-
-            val performTap = navCls.getDeclaredMethod(
-                "performTap",
-                View::class.java,
-                ViewGroup::class.java,
-                Int::class.javaPrimitiveType,
-                Int::class.javaPrimitiveType
-            )
-            hook(performTap)
-                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
-                .intercept { chain ->
-                    val state = chain.thisObject
-                    val idx = (chain.getArg(2) as? Int) ?: -1
-                    if (state != null && idx >= 0 && idx != 2) {
-                        trackedBiliTab[state] = idx
-                    }
-                    chain.proceed()
-                }
-
-            val resolveSel = navCls.getDeclaredMethod(
-                "resolveSelectedIndex",
-                ViewGroup::class.java,
-                Int::class.javaPrimitiveType
-            )
-            hook(resolveSel)
+            // Override GlassHostLayout.resolveSelectedFromViewState() directly!
+            val resolveFromView = hostCls.getDeclaredMethod("resolveSelectedFromViewState")
+            hook(resolveFromView)
                 .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                 .intercept { chain ->
                     val orig = chain.proceed() as? Int
-                    val state = chain.thisObject
-                    val source = chain.getArg(0) as? ViewGroup
-                    if (state != null && source != null) {
-                        val root = source.rootView
-                        val homePageId = source.resources.getIdentifier("primary_multi_page_layout", "id", BILI_PKG)
+                    val host = chain.thisObject as? View
+                    if (host != null) {
+                        val root = host.rootView
+                        val homePageId = host.resources.getIdentifier("primary_multi_page_layout", "id", BILI_PKG)
                         val homePage = if (homePageId != 0) root?.findViewById<View>(homePageId) else null
                         if (homePage != null && homePage.isShown) {
-                            trackedBiliTab[state] = 0
+                            lastBiliTabIndex = 0
                             return@intercept 0
                         }
-                        val tracked = trackedBiliTab[state]
-                        if (tracked != null && tracked != 0 && (orig == null || orig == 0)) {
+                        val tracked = lastBiliTabIndex
+                        if (tracked != 0 && (orig == null || orig == 0)) {
                             return@intercept tracked
                         }
                     }
                     orig
                 }
 
-            logInfo("Hooked BilibiliNavigationState selection tracking (fixes indicator snap-back)")
+            logInfo("Hooked GlassHostLayout.resolveSelectedFromViewState + touch slot tracker")
         } catch (t: Throwable) {
             biliNavStateHooked.set(false)
-            logInfo("Failed to hook BilibiliNavigationState: ${t.message}")
+            logInfo("Failed to hook GlassHostLayout selection: ${t.message}")
         }
     }
 
