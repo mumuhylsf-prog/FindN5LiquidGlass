@@ -325,7 +325,7 @@ class LiquidTabFixHook : XposedModule() {
             0
         }
         val effectiveH = if (bottomInset in 1 until (h - 24)) h - bottomInset else h
-        val x = w.toFloat() * (index + 0.5f) / count.toFloat()
+        val tapX = w.toFloat() * (index + 0.5f) / count.toFloat()
 
         // Try dead-center of the real tab row above the nav bar inset first, then fallbacks
         val candidateYs = floatArrayOf(
@@ -340,12 +340,12 @@ class LiquidTabFixHook : XposedModule() {
         }
         val props = arrayOf(prop)
 
-        for (y in candidateYs) {
+        for (tapY in candidateYs) {
             val downTime = SystemClock.uptimeMillis()
             val coords = arrayOf(
                 MotionEvent.PointerCoords().apply {
-                    this.x = x
-                    this.y = y
+                    x = tapX
+                    y = tapY
                     pressure = 1.0f
                     size = 1.0f
                 }
@@ -373,7 +373,7 @@ class LiquidTabFixHook : XposedModule() {
                 } finally {
                     up.recycle()
                 }
-                logInfo("Bili Compose click idx=$index/$count w=$w h=$h inset=$bottomInset x=${x.toInt()} y=${y.toInt()} down=$downHandled up=$upHandled")
+                logInfo("Bili Compose click idx=$index/$count w=$w h=$h inset=$bottomInset x=${tapX.toInt()} y=${tapY.toInt()} down=$downHandled up=$upHandled")
                 return true
             } else {
                 val cancel = MotionEvent.obtain(
@@ -388,7 +388,7 @@ class LiquidTabFixHook : XposedModule() {
                 }
             }
         }
-        logInfo("Bili Compose click MISSED idx=$index/$count w=$w h=$h inset=$bottomInset x=${x.toInt()}")
+        logInfo("Bili Compose click MISSED idx=$index/$count w=$w h=$h inset=$bottomInset x=${tapX.toInt()}")
         return false
     }
 
