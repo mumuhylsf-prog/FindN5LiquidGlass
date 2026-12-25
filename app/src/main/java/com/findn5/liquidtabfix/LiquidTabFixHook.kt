@@ -50,6 +50,8 @@ class LiquidTabFixHook : XposedModule() {
         private const val BILI_PKG = "tv.danmaku.bili"
         private const val BILI_MAIN_ACTIVITY = "tv.danmaku.bili.MainActivityV2"
         private const val BILI_STORY_ACTIVITY = "com.bilibili.video.story.StoryVideoActivity"
+        private const val BILI_STORY_TRANSPARENT_ACTIVITY =
+            "com.bilibili.video.story.StoryTransparentActivity"
 
         private const val AMAP_PKG = "com.autonavi.minimap"
         private const val AMAP_LITE_TAB_BAR_CLASS = "com.autonavi.bundle.uitemplate.tab.LiteTabBar"
@@ -250,7 +252,11 @@ class LiquidTabFixHook : XposedModule() {
                         val clsName = act.javaClass.name
                         if (pkg == XHS_PKG && clsName == XHS_INDEX_ACTIVITY) {
                             attachXhsFix(act)
-                        } else if (pkg == BILI_PKG && clsName == BILI_STORY_ACTIVITY) {
+                        } else if (pkg == BILI_PKG &&
+                            (clsName == BILI_STORY_ACTIVITY ||
+                                clsName == BILI_STORY_TRANSPARENT_ACTIVITY ||
+                                clsName.startsWith("com.bilibili.video.story."))
+                        ) {
                             attachBiliStoryFix(act)
                         } else if (pkg == BILI_PKG && clsName == BILI_MAIN_ACTIVITY) {
                             ensureBiliGlassHooks(act, isPrimaryUser, isDualUser)
@@ -261,7 +267,7 @@ class LiquidTabFixHook : XposedModule() {
                     res
                 }
 
-            logInfo("Loaded v1.0.23 for $pkg (userId=$userId)")
+            logInfo("Loaded v1.0.25 for $pkg (userId=$userId)")
         } catch (t: Throwable) {
             logInfo("Failed to hook $pkg: ${t.message}")
         }
@@ -1442,6 +1448,7 @@ class LiquidTabFixHook : XposedModule() {
         if (danmakuLayerId == 0) return
 
         val containerSheetIds = intArrayOf(
+            res.getIdentifier("sheet", "id", BILI_PKG),
             res.getIdentifier("story_comment_container", "id", BILI_PKG),
             res.getIdentifier("story_secondary_comment_container", "id", BILI_PKG),
             res.getIdentifier("story_dialog_component_container", "id", BILI_PKG),
@@ -1459,9 +1466,13 @@ class LiquidTabFixHook : XposedModule() {
             res.getIdentifier("story_dialog_up_guardian", "id", BILI_PKG),
             res.getIdentifier("story_tab_dialog_layout", "id", BILI_PKG),
             res.getIdentifier("story_tab_drag_area", "id", BILI_PKG),
+            res.getIdentifier("story_bottom_tab_layout", "id", BILI_PKG),
+            res.getIdentifier("story_bottom_expand", "id", BILI_PKG),
             res.getIdentifier("story_space_head", "id", BILI_PKG),
             res.getIdentifier("story_bottom_pager", "id", BILI_PKG)
         ).filter { it != 0 }.toIntArray()
+
+        logInfo("Attached BiliStoryFix to ${activity.javaClass.name}")
 
         val loc = IntArray(2)
         var lastSheetOpen = false
@@ -1585,6 +1596,7 @@ class LiquidTabFixHook : XposedModule() {
         }
         val cls = root.javaClass.name
         if ((cls == "com.bilibili.video.story.view.StoryTabDragArea" ||
+                cls == "com.bilibili.video.story.view.StoryTabDialogConstraintLayout" ||
                 cls == "com.bilibili.video.story.view.StoryDialogExpandButton") &&
             root.width > 0 && root.height > 0
         ) {
