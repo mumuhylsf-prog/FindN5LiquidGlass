@@ -172,6 +172,7 @@ class LiquidTabFixHook : XposedModule() {
     private val attachedDualTopAdapter = Collections.newSetFromMap(WeakHashMap<Activity, Boolean>())
 
     private val biliSessionHooked = AtomicBoolean(false)
+    private val biliDualBridgeHooked = AtomicBoolean(false)
     private val biliOverlayTouchShielded = AtomicBoolean(false)
     private val biliNavStateHooked = AtomicBoolean(false)
     private val biliNativeTabHooked = AtomicBoolean(false)
@@ -217,6 +218,7 @@ class LiquidTabFixHook : XposedModule() {
                                     disableBiliTopOverlayAndSession(v)
                                 } else if (isDualUser) {
                                     shieldDualOverlayTouch(v)
+                                    hookDualBiliSessionSingleRowBridge(v)
                                 }
                             } else if (cname == GLASS_HOST_CLASS) {
                                 hookBiliNavStateSelection(v)
@@ -241,15 +243,12 @@ class LiquidTabFixHook : XposedModule() {
                             attachBiliStoryFix(act)
                         } else if (pkg == BILI_PKG && clsName == BILI_MAIN_ACTIVITY) {
                             ensureBiliGlassHooks(act, isPrimaryUser, isDualUser)
-                            if (isDualUser) {
-                                attachBiliDualSingleRowTopGlass(act)
-                            }
                         }
                     }
                     res
                 }
 
-            logInfo("Loaded v1.0.18 for $pkg (userId=$userId)")
+            logInfo("Loaded v1.0.19 for $pkg (userId=$userId)")
         } catch (t: Throwable) {
             logInfo("Failed to hook $pkg: ${t.message}")
         }
@@ -330,6 +329,7 @@ class LiquidTabFixHook : XposedModule() {
                 disableBiliTopOverlayAndSession(v)
             } else if (isDualUser) {
                 shieldDualOverlayTouch(v)
+                hookDualBiliSessionSingleRowBridge(v)
             }
         }
         if (v is ViewGroup) {
@@ -689,9 +689,76 @@ class LiquidTabFixHook : XposedModule() {
     }
 
     // -------------------------------------------------------------------------
-    // Dual-App Bilibili (User 999): Folded = LiquidTab top glass;
-    // Unfolded = hide stale crashing Overlay + AGSL foreground rim on single-row top bar
+    // Dual-App Bilibili (User 999): Bridge unfolded single-row top_bar_fixed
+    // into LiquidTab's BilibiliHomeLayoutHooks$Session (header, strip) so
+    // LiquidTab's OWN native Overlay & ComposeHomeBinding take over the
+    // unfolded top bar cleanly with zero stale-node crashes!
     // -------------------------------------------------------------------------
+    private fun hookDualBiliSessionSingleRowBridge(overlay: View) {
+        if (!biliDualBridgeHooked.compareAndSet(false, true)) return
+        try {
+            val cl = overlay.javaClass.classLoader ?: return
+            val sessionCls = Class.forName(BILI_TOP_SESSION_CLASS, false, cl)
+
+            // 1. Hook Session.find(String name, View root):
+            //    When unfolded, top_bar_collapsible has height == 0 while all controls
+            //    live inside top_bar_fixed; redirect "top_bar_collapsible" -> top_bar_fixed.
+            val findMethod = sessionCls.declaredMethods.firstOrNull {
+                it.name == "find" &&
+                    it.parameterTypes.size == 2 &&
+                    it.parameterTypes[0] == String::class.java
+            }
+            if (findMethod != null) {
+                findMethod.isAccessible = true
+                hook(findMethod)
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .intercept { chain ->
+                        val name = chain.getArg(0) as? String
+                        val res = chain.proceed() as? View
+                        if (name == "top_bar_collapsible" && (res == null || !res.isShown || res.height <= 0)) {
+                            val root = chain.getArg(1) as? View
+                            val fixedId = root?.resources?.getIdentifier("top_bar_fixed", "id", BILI_PKG) ?: 0
+                            val fixed = if (fixedId != 0) root?.findViewById<View>(fixedId) else null
+                            if (fixed != null && fixed.isShown && fixed.height > 0) {
+                                return@intercept fixed
+                            }
+                        }
+                        res
+                    }
+            }
+
+            // 2. Hook Session.bindCompose(ViewGroup header, ViewGroup strip):
+            //    Ensure unfolded single-row passes (strip, strip) so ComposeHomeBinding
+            //    rebinds cleanly to the live unfolded Compose tree and drops stale folded nodes.
+            val bindCompose = sessionCls.declaredMethods.firstOrNull {
+                it.name == "bindCompose" && it.parameterTypes.size == 2
+            }
+            if (bindCompose != null) {
+                bindCompose.isAccessible = true
+                hook(bindCompose)
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .intercept { chain ->
+                        val header = chain.getArg(0) as? ViewGroup
+                        val strip = chain.getArg(1) as? ViewGroup
+                        if (strip != null && strip.isShown && strip.height > 0 &&
+                            (header == null || !header.isShown || header.height <= 0)
+                        ) {
+                            val ok = chain.proceed(arrayOf(strip, strip))
+                            logInfo("Bridged unfolded top_bar_fixed (${strip.width}x${strip.height}) -> Session.bindCompose: $ok")
+                            ok
+                        } else {
+                            chain.proceed()
+                        }
+                    }
+            }
+
+            logInfo("Installed User 999 unfolded single-row -> LiquidTab Session.bindCompose bridge (v1.0.19)")
+        } catch (t: Throwable) {
+            biliDualBridgeHooked.set(false)
+            logInfo("Failed to install User 999 Session bridge: ${t.javaClass.simpleName}: ${t.message}")
+        }
+    }
+
     private fun shieldDualOverlayTouch(overlay: View) {
         if (!biliOverlayTouchShielded.compareAndSet(false, true)) return
         try {
