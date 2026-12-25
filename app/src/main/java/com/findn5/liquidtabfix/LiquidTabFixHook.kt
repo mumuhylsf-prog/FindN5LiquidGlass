@@ -15,10 +15,12 @@ import android.os.Build
 import android.os.Process
 import android.os.SystemClock
 import android.util.Log
+import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.ViewTreeObserver
+import android.view.WindowInsets
 import android.widget.ImageView
 import android.widget.TextView
 import io.github.libxposed.api.XposedInterface
@@ -168,26 +170,65 @@ class LiquidTabFixHook : XposedModule() {
                             attachXhsFix(act)
                         } else if (pkg == BILI_PKG && clsName == BILI_STORY_ACTIVITY) {
                             attachBiliStoryFix(act)
-                        } else if (pkg == BILI_PKG && clsName == BILI_MAIN_ACTIVITY && isDualUser) {
-                            attachBiliDualSingleRowTopGlass(act)
+                        } else if (pkg == BILI_PKG && clsName == BILI_MAIN_ACTIVITY) {
+                            ensureBiliGlassHooks(act, isPrimaryUser, isDualUser)
+                            if (isDualUser) {
+                                attachBiliDualSingleRowTopGlass(act)
+                            }
                         }
                     }
                     res
                 }
 
-            logInfo("Loaded v1.0.14 for $pkg (userId=$userId)")
+            logInfo("Loaded v1.0.15 for $pkg (userId=$userId)")
         } catch (t: Throwable) {
             logInfo("Failed to hook $pkg: ${t.message}")
         }
     }
 
+    // Fallback scanner on MainActivityV2.onResume so we never miss GlassHostLayout / Overlay
+    // even if View.onAttachedToWindow was skipped or occurred before hook registration.
+    private fun ensureBiliGlassHooks(activity: Activity, isPrimaryUser: Boolean, isDualUser: Boolean) {
+        val decor = activity.window?.decorView ?: return
+        val scan = Runnable {
+            try {
+                scanBiliViews(decor, isPrimaryUser, isDualUser)
+            } catch (_: Throwable) {
+            }
+        }
+        decor.post(scan)
+        decor.postDelayed(scan, 500L)
+        decor.postDelayed(scan, 1500L)
+    }
+
+    private fun scanBiliViews(v: View, isPrimaryUser: Boolean, isDualUser: Boolean) {
+        val cname = v.javaClass.name
+        if (cname == GLASS_HOST_CLASS) {
+            hookBiliNavStateSelection(v)
+        } else if (cname == BILI_TOP_OVERLAY_CLASS) {
+            if (isPrimaryUser) {
+                disableBiliTopOverlayAndSession(v)
+            } else if (isDualUser) {
+                shieldDualOverlayTouch(v)
+            }
+        }
+        if (v is ViewGroup) {
+            for (i in 0 until v.childCount) {
+                scanBiliViews(v.getChildAt(i), isPrimaryUser, isDualUser)
+            }
+        }
+    }
+
     // -------------------------------------------------------------------------
-    // Fix Bilibili 9.24.0 bottom indicator snap-back to index 0:
-    // Bilibili 9.24.0's inner Home ViewPager makes LiquidTab's resolveSelectedIndex()
-    // always return the inner pager index (0), overriding the real bottom tab.
-    // Hook GlassHostLayout.performNavigationSelectionNow(int) (covers both tap & drag)
-    // and override GlassHostLayout.resolveSelectedFromViewState() to return the
-    // tracked bottom tab index directly.
+    // Fix Bilibili 9.24.0 bottom tab switching & indicator snap-back:
+    // 1. Bilibili 9.24.0's tab_host is WindowAwareComposeView (edge-to-edge height=174px,
+    //    bottom ~107px is system navigation bar inset, actual Compose tabs are in top ~67px).
+    //    LiquidTab's dispatchNativeTouch() clicks at y = height/2 (87px), which lands in the
+    //    empty navigation bar inset below the Compose buttons!
+    //    Hook dispatchNativeTouch() to subtract bottom WindowInsets and click dead-center of
+    //    the real Compose tab row (with multi-Y fallback if ACTION_DOWN is not consumed).
+    // 2. Override resolveSelectedFromViewState() to return the tracked tab index so Bilibili's
+    //    inner Home ViewPager (0) doesn't snap the indicator back to tab 0.
     // -------------------------------------------------------------------------
     private fun hookBiliNavStateSelection(glassHost: View) {
         if (!biliNavStateHooked.compareAndSet(false, true)) return
@@ -196,44 +237,30 @@ class LiquidTabFixHook : XposedModule() {
             val cl = hostCls.classLoader ?: return
             val navCls = Class.forName(BILI_NAV_STATE_CLASS, false, cl)
 
-            // 1. Hook GlassHostLayout.performNavigationSelectionNow(int) - exact target tab for both tap & drag!
-            for (m in hostCls.declaredMethods) {
-                if (m.name == "performNavigationSelectionNow" &&
-                    m.parameterTypes.size == 1 &&
-                    m.parameterTypes[0] == Int::class.javaPrimitiveType
-                ) {
-                    hook(m)
-                        .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
-                        .intercept { chain ->
-                            val idx = (chain.getArg(0) as? Int) ?: -1
-                            if (idx in 0..4 && idx != 2) {
-                                if (lastBiliTabIndex != idx) {
-                                    lastBiliTabIndex = idx
-                                    logInfo("Bili tab selected (performNavigationSelectionNow): $idx")
-                                }
-                            }
-                            chain.proceed()
-                        }
-                }
-            }
-
-            // 2. Also track BilibiliNavigationState callbacks & system back -> reset to 0
+            // 1. Fix BilibiliNavigationState.dispatchNativeTouch(ViewGroup, int, int) for Compose tab_host!
             for (m in navCls.declaredMethods) {
-                if (m.name == "onNavigationSelectionRequested" || m.name == "onNavigationTabSwitched") {
+                if (m.name == "dispatchNativeTouch" && m.parameterTypes.size == 3) {
+                    hook(m)
+                        .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                        .intercept { chain ->
+                            val source = chain.getArg(0) as? ViewGroup
+                            val index = (chain.getArg(1) as? Int) ?: -1
+                            val count = (chain.getArg(2) as? Int) ?: 0
+                            if (source != null && count > 0 && index in 0 until count) {
+                                val ok = dispatchComposeTabClick(source, index, count)
+                                if (ok && index != 2) {
+                                    lastBiliTabIndex = index
+                                }
+                                ok
+                            } else {
+                                chain.proceed()
+                            }
+                        }
+                } else if (m.name == "onNavigationSelectionRequested" || m.name == "onNavigationTabSwitched") {
                     hook(m)
                         .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                         .intercept { chain ->
                             val idx = (chain.getArg(0) as? Int) ?: -1
-                            if (idx in 0..4 && idx != 2) {
-                                lastBiliTabIndex = idx
-                            }
-                            chain.proceed()
-                        }
-                } else if (m.name == "performTap" && m.parameterTypes.size == 4) {
-                    hook(m)
-                        .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
-                        .intercept { chain ->
-                            val idx = (chain.getArg(2) as? Int) ?: -1
                             if (idx in 0..4 && idx != 2) {
                                 lastBiliTabIndex = idx
                             }
@@ -253,23 +280,25 @@ class LiquidTabFixHook : XposedModule() {
                 }
             }
 
-            // 3. Fallback: record slot from GlassHostLayout.dispatchTouchEvent ACTION_UP X coordinate
-            val dispatchTouch = hostCls.getDeclaredMethod("dispatchTouchEvent", MotionEvent::class.java)
-            hook(dispatchTouch)
-                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
-                .intercept { chain ->
-                    val host = chain.thisObject as? View
-                    val ev = chain.getArg(0) as? MotionEvent
-                    if (host != null && ev != null && ev.actionMasked == MotionEvent.ACTION_UP && host.width > 0) {
-                        val slot = ((ev.x / host.width.toFloat()) * 5f).toInt().coerceIn(0, 4)
-                        if (slot != 2) {
-                            lastBiliTabIndex = slot
+            // 2. Track GlassHostLayout.performNavigationSelectionNow(int)
+            for (m in hostCls.declaredMethods) {
+                if (m.name == "performNavigationSelectionNow" &&
+                    m.parameterTypes.size == 1 &&
+                    m.parameterTypes[0] == Int::class.javaPrimitiveType
+                ) {
+                    hook(m)
+                        .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                        .intercept { chain ->
+                            val idx = (chain.getArg(0) as? Int) ?: -1
+                            if (idx in 0..4 && idx != 2) {
+                                lastBiliTabIndex = idx
+                            }
+                            chain.proceed()
                         }
-                    }
-                    chain.proceed()
                 }
+            }
 
-            // 4. Override GlassHostLayout.resolveSelectedFromViewState() directly with tracked tab!
+            // 3. Override GlassHostLayout.resolveSelectedFromViewState() with tracked tab
             val resolveFromView = hostCls.getDeclaredMethod("resolveSelectedFromViewState")
             hook(resolveFromView)
                 .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
@@ -278,11 +307,89 @@ class LiquidTabFixHook : XposedModule() {
                     lastBiliTabIndex
                 }
 
-            logInfo("Hooked GlassHostLayout.resolveSelectedFromViewState + performNavigationSelectionNow (v1.0.14)")
+            logInfo("Hooked Bilibili dispatchNativeTouch (inset-aware) + resolveSelectedFromViewState (v1.0.15)")
         } catch (t: Throwable) {
             biliNavStateHooked.set(false)
             logInfo("Failed to hook GlassHostLayout selection: ${t.message}")
         }
+    }
+
+    private fun dispatchComposeTabClick(source: ViewGroup, index: Int, count: Int): Boolean {
+        val w = source.width
+        val h = source.height
+        if (w <= 0 || h <= 0) return false
+
+        val bottomInset = if (Build.VERSION.SDK_INT >= 30) {
+            source.rootWindowInsets?.getInsets(WindowInsets.Type.navigationBars())?.bottom ?: 0
+        } else {
+            0
+        }
+        val effectiveH = if (bottomInset in 1 until (h - 24)) h - bottomInset else h
+        val x = w.toFloat() * (index + 0.5f) / count.toFloat()
+
+        // Try dead-center of the real tab row above the nav bar inset first, then fallbacks
+        val candidateYs = floatArrayOf(
+            effectiveH * 0.5f,
+            (h * 0.22f).coerceAtLeast(12f),
+            h * 0.5f
+        )
+
+        val prop = MotionEvent.PointerProperties().apply {
+            id = 0
+            toolType = MotionEvent.TOOL_TYPE_FINGER
+        }
+        val props = arrayOf(prop)
+
+        for (y in candidateYs) {
+            val downTime = SystemClock.uptimeMillis()
+            val coords = arrayOf(
+                MotionEvent.PointerCoords().apply {
+                    this.x = x
+                    this.y = y
+                    pressure = 1.0f
+                    size = 1.0f
+                }
+            )
+            val down = MotionEvent.obtain(
+                downTime, downTime, MotionEvent.ACTION_DOWN,
+                1, props, coords, 0, 0, 1.0f, 1.0f, 0, 0,
+                InputDevice.SOURCE_TOUCHSCREEN, 0
+            )
+            var downHandled = false
+            try {
+                downHandled = source.dispatchTouchEvent(down)
+            } finally {
+                down.recycle()
+            }
+            if (downHandled) {
+                val up = MotionEvent.obtain(
+                    downTime, downTime + 20L, MotionEvent.ACTION_UP,
+                    1, props, coords, 0, 0, 1.0f, 1.0f, 0, 0,
+                    InputDevice.SOURCE_TOUCHSCREEN, 0
+                )
+                var upHandled = false
+                try {
+                    upHandled = source.dispatchTouchEvent(up)
+                } finally {
+                    up.recycle()
+                }
+                logInfo("Bili Compose click idx=$index/$count w=$w h=$h inset=$bottomInset x=${x.toInt()} y=${y.toInt()} down=$downHandled up=$upHandled")
+                return true
+            } else {
+                val cancel = MotionEvent.obtain(
+                    downTime, downTime + 5L, MotionEvent.ACTION_CANCEL,
+                    1, props, coords, 0, 0, 1.0f, 1.0f, 0, 0,
+                    InputDevice.SOURCE_TOUCHSCREEN, 0
+                )
+                try {
+                    source.dispatchTouchEvent(cancel)
+                } finally {
+                    cancel.recycle()
+                }
+            }
+        }
+        logInfo("Bili Compose click MISSED idx=$index/$count w=$w h=$h inset=$bottomInset x=${x.toInt()}")
+        return false
     }
 
     // -------------------------------------------------------------------------
