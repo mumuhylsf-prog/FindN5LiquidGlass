@@ -2,12 +2,17 @@ package com.findn5.liquidtabfix
 
 import android.app.Activity
 import android.content.res.Configuration
+import android.graphics.BlendMode
 import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.ColorFilter
 import android.graphics.LinearGradient
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.PixelFormat
 import android.graphics.RectF
+import android.graphics.RenderEffect
+import android.graphics.RenderNode
 import android.graphics.RuntimeShader
 import android.graphics.Shader
 import android.graphics.drawable.Drawable
@@ -53,6 +58,62 @@ class LiquidTabFixHook : XposedModule() {
 
         private const val TAG_HIDDEN_BY_FIX = 0x5F17A801
         private const val TAG_SINGLE_ROW_GLASS = 0x5F17A803
+        private const val TAG_BACKDROP_VIEW = 0x5F17A804
+        private const val TAG_ORIG_TOP_MARGIN = 0x5F17A805
+        private const val TAG_ORIG_TOP_PAD = 0x5F17A806
+
+        private const val UNFOLDED_REFRACT_AGSL = """
+            uniform shader content;
+            uniform float2 uSize;
+            uniform float uRadius;
+            uniform float uDark;
+
+            float sdRoundedBox(float2 p, float2 b, float r) {
+                float2 q = abs(p) - b + float2(r);
+                return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
+            }
+
+            half4 main(float2 fragCoord) {
+                float2 halfSize = uSize * 0.5;
+                float2 p = fragCoord - halfSize;
+                float r = min(uRadius, min(halfSize.x, halfSize.y) - 1.0);
+                float d = sdRoundedBox(p, halfSize, r);
+                if (d > 0.5) return half4(0.0);
+
+                // Edge refraction + subtle chromatic dispersion near the bevel
+                float bevelW = min(26.0, halfSize.y * 0.65);
+                float edgeT = clamp(1.0 - (-d) / max(bevelW, 1.0), 0.0, 1.0);
+                float rimCurve = edgeT * edgeT * (3.0 - 2.0 * edgeT);
+                float2 dir = normalize(p / max(halfSize, float2(1.0)) + float2(1e-4));
+                float refractPx = rimCurve * 14.0;
+                float dispPx = rimCurve * 3.2;
+
+                half4 cR = content.eval(clamp(fragCoord - dir * (refractPx + dispPx), float2(1.0), uSize - float2(1.0)));
+                half4 cG = content.eval(clamp(fragCoord - dir * refractPx,            float2(1.0), uSize - float2(1.0)));
+                half4 cB = content.eval(clamp(fragCoord - dir * (refractPx - dispPx), float2(1.0), uSize - float2(1.0)));
+                half3 refracted = half3(cR.r, cG.g, cB.b);
+
+                // Frosted liquid glass body tint
+                half3 tint = mix(half3(0.96, 0.97, 0.99), half3(0.11, 0.13, 0.17), half(uDark));
+                half tintAmt = mix(half(0.42), half(0.48), half(uDark));
+                half3 col = mix(refracted, tint, tintAmt);
+
+                // Top-left & bottom-right liquid specular highlight along the curved rim
+                float2 n = normalize(p + float2(1e-4));
+                float topLight = clamp(-n.y * 0.75 - n.x * 0.35 + 0.45, 0.0, 1.0);
+                float botLight = clamp( n.y * 0.65 + n.x * 0.25 + 0.20, 0.0, 1.0);
+                float spec = rimCurve * (topLight * 0.55 + botLight * 0.25);
+                half3 specCol = mix(half3(1.0, 1.0, 1.0), half3(0.84, 0.92, 1.0), half(uDark));
+                col = mix(col, specCol, half(clamp(spec, 0.0, 0.68)));
+
+                // Crisp 1.5px glass rim hairline
+                float hairline = smoothstep(-2.4, -0.4, d) * (1.0 - smoothstep(-0.4, 0.6, d));
+                col = mix(col, specCol, half(hairline * mix(0.80, 0.55, uDark)));
+
+                float aa = 1.0 - smoothstep(-0.6, 0.6, d);
+                return half4(col * half(aa), half(aa));
+            }
+        """
 
         private const val SINGLE_ROW_GLASS_AGSL = """
             uniform float2 uSize;
@@ -188,7 +249,7 @@ class LiquidTabFixHook : XposedModule() {
                     res
                 }
 
-            logInfo("Loaded v1.0.17 for $pkg (userId=$userId)")
+            logInfo("Loaded v1.0.18 for $pkg (userId=$userId)")
         } catch (t: Throwable) {
             logInfo("Failed to hook $pkg: ${t.message}")
         }
@@ -694,7 +755,9 @@ class LiquidTabFixHook : XposedModule() {
 
         val topFixedId = res.getIdentifier("top_bar_fixed", "id", BILI_PKG)
         val appBarId = res.getIdentifier("app_bar", "id", BILI_PKG)
-        val targetId = if (topFixedId != 0) topFixedId else appBarId
+        val appBar = if (appBarId != 0) decor.findViewById<ViewGroup>(appBarId) else null
+        val topFixed = if (topFixedId != 0) decor.findViewById<View>(topFixedId) else null
+        val targetBar = topFixed ?: appBar
 
         if (isUnfoldedLarge) {
             visitAllByClassName(decor, BILI_TOP_OVERLAY_CLASS) { overlay ->
@@ -704,32 +767,12 @@ class LiquidTabFixHook : XposedModule() {
                     overlay.alpha = 0f
                 }
             }
-            if (targetId != 0) {
-                updateAllById(decor, targetId) { bar ->
-                    if (!bar.isShown || bar.width <= 0 || bar.height <= 0) return@updateAllById
-                    val existing = bar.foreground as? SingleRowGlassForegroundDrawable
-                    if (existing != null) {
-                        existing.updateTheme(isDark)
-                    } else {
-                        bar.foreground = SingleRowGlassForegroundDrawable(
-                            cornerRadiusPx = 26f * density,
-                            insetHPx = 12f * density,
-                            insetVPx = 4f * density,
-                            isDark = isDark
-                        )
-                        bar.setTag(TAG_SINGLE_ROW_GLASS, true)
-                        logInfo("Applied unfolded single-row AGSL glass (${bar.width}x${bar.height})")
-                    }
-                }
+            if (appBar != null && targetBar != null && targetBar.isShown && targetBar.width > 0 && targetBar.height > 0) {
+                applyUnfoldedLiveBackdropGlass(appBar, targetBar, density, isDark)
             }
         } else {
-            if (targetId != 0) {
-                updateAllById(decor, targetId) { bar ->
-                    if (bar.getTag(TAG_SINGLE_ROW_GLASS) == true) {
-                        bar.setTag(TAG_SINGLE_ROW_GLASS, null)
-                        bar.foreground = null
-                    }
-                }
+            if (appBar != null && targetBar != null) {
+                restoreFoldedTopBar(appBar, targetBar)
             }
             visitAllByClassName(decor, BILI_TOP_OVERLAY_CLASS) { overlay ->
                 if (overlay.getTag(TAG_HIDDEN_BY_FIX) == true) {
@@ -738,6 +781,251 @@ class LiquidTabFixHook : XposedModule() {
                     overlay.alpha = 1f
                 }
             }
+        }
+    }
+
+    private fun applyUnfoldedLiveBackdropGlass(
+        appBar: ViewGroup,
+        targetBar: View,
+        density: Float,
+        isDark: Boolean
+    ) {
+        val parent = appBar.parent as? ViewGroup ?: return
+        val barH = appBar.height.takeIf { it > 0 } ?: targetBar.height
+        if (barH <= 0) return
+
+        // 1. Find the scrolling feed sibling right below app_bar in CoordinatorLayout
+        val feedView = findFeedSibling(parent, appBar)
+        if (feedView != null) {
+            val lp = feedView.layoutParams as? ViewGroup.MarginLayoutParams
+            if (lp != null && feedView.getTag(TAG_ORIG_TOP_MARGIN) == null) {
+                feedView.setTag(TAG_ORIG_TOP_MARGIN, lp.topMargin)
+                lp.topMargin = lp.topMargin - barH
+                feedView.layoutParams = lp
+            }
+            if (feedView.getTag(TAG_ORIG_TOP_PAD) == null) {
+                feedView.setTag(TAG_ORIG_TOP_PAD, feedView.paddingTop)
+                feedView.setPadding(feedView.paddingLeft, feedView.paddingTop + barH, feedView.paddingRight, feedView.paddingBottom)
+                if (feedView is ViewGroup) {
+                    feedView.clipToPadding = false
+                }
+            }
+        }
+
+        // 2. Make app_bar & targetBar transparent + knock out opaque Compose background with hardware BlendMode
+        appBar.background = null
+        targetBar.background = null
+        appBar.elevation = 0f
+        appBar.translationZ = 14f * density
+
+        val blendPaint = Paint().apply {
+            if (Build.VERSION.SDK_INT >= 29) {
+                blendMode = if (isDark) BlendMode.LIGHTEN else BlendMode.MULTIPLY
+            }
+        }
+        targetBar.setLayerType(View.LAYER_TYPE_HARDWARE, blendPaint)
+        targetBar.foreground = null
+        targetBar.setTag(TAG_SINGLE_ROW_GLASS, true)
+
+        // 3. Attach or update our live RenderNode + RenderEffect liquid glass backdrop right behind app_bar
+        var backdrop = parent.getTag(TAG_BACKDROP_VIEW) as? UnfoldedTopGlassBackdropView
+        if (backdrop == null || backdrop.parent !== parent) {
+            (backdrop?.parent as? ViewGroup)?.removeView(backdrop)
+            backdrop = UnfoldedTopGlassBackdropView(
+                context = appBar.context,
+                appBarRef = WeakReference(appBar),
+                feedRef = WeakReference(feedView),
+                cornerRadiusPx = 28f * density,
+                insetHPx = 14f * density,
+                insetVPx = 4f * density,
+                isDark = isDark
+            )
+            val appBarIdx = parent.indexOfChild(appBar).coerceAtLeast(0)
+            val lp = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            parent.addView(backdrop, appBarIdx, lp)
+            backdrop.translationZ = 12f * density
+            parent.setTag(TAG_BACKDROP_VIEW, backdrop)
+            logInfo("Installed unfolded live-backdrop liquid glass (${targetBar.width}x${targetBar.height})")
+        } else {
+            backdrop.visibility = View.VISIBLE
+            backdrop.updateRefs(appBar, feedView, isDark)
+            backdrop.invalidate()
+        }
+    }
+
+    private fun restoreFoldedTopBar(appBar: ViewGroup, targetBar: View) {
+        val parent = appBar.parent as? ViewGroup
+        if (targetBar.getTag(TAG_SINGLE_ROW_GLASS) == true) {
+            targetBar.setTag(TAG_SINGLE_ROW_GLASS, null)
+            targetBar.setLayerType(View.LAYER_TYPE_NONE, null)
+            targetBar.foreground = null
+            appBar.translationZ = 0f
+        }
+        if (parent != null) {
+            (parent.getTag(TAG_BACKDROP_VIEW) as? View)?.let { bg ->
+                bg.visibility = View.GONE
+            }
+            val feedView = findFeedSibling(parent, appBar)
+            if (feedView != null) {
+                (feedView.getTag(TAG_ORIG_TOP_MARGIN) as? Int)?.let { origM ->
+                    val lp = feedView.layoutParams as? ViewGroup.MarginLayoutParams
+                    if (lp != null) {
+                        lp.topMargin = origM
+                        feedView.layoutParams = lp
+                    }
+                    feedView.setTag(TAG_ORIG_TOP_MARGIN, null)
+                }
+                (feedView.getTag(TAG_ORIG_TOP_PAD) as? Int)?.let { origP ->
+                    feedView.setPadding(feedView.paddingLeft, origP, feedView.paddingRight, feedView.paddingBottom)
+                    feedView.setTag(TAG_ORIG_TOP_PAD, null)
+                }
+            }
+        }
+    }
+
+    private fun findFeedSibling(parent: ViewGroup, appBar: View): View? {
+        var best: View? = null
+        var bestH = 0
+        for (i in 0 until parent.childCount) {
+            val child = parent.getChildAt(i)
+            if (child === appBar || child is UnfoldedTopGlassBackdropView) continue
+            if (child.visibility == View.VISIBLE && child.height > bestH && child.height > 400) {
+                bestH = child.height
+                best = child
+            }
+        }
+        return best
+    }
+
+    private class UnfoldedTopGlassBackdropView(
+        context: android.content.Context,
+        private var appBarRef: WeakReference<View>,
+        private var feedRef: WeakReference<View?>,
+        private val cornerRadiusPx: Float,
+        private val insetHPx: Float,
+        private val insetVPx: Float,
+        private var isDark: Boolean
+    ) : View(context) {
+
+        private val blurNode = RenderNode("UnfoldedTopGlassBackdrop")
+        private val clipPath = Path()
+        private val rect = RectF()
+        private val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.TRANSPARENT
+        }
+        private val fallbackPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val refractShader: RuntimeShader? = if (Build.VERSION.SDK_INT >= 33) {
+            try {
+                RuntimeShader(UNFOLDED_REFRACT_AGSL)
+            } catch (_: Throwable) {
+                null
+            }
+        } else {
+            null
+        }
+        private var isRecording = false
+
+        private val preDrawListener = ViewTreeObserver.OnPreDrawListener {
+            if (visibility == VISIBLE && !isRecording) {
+                invalidate()
+            }
+            true
+        }
+
+        init {
+            isClickable = false
+            isFocusable = false
+            importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+
+        fun updateRefs(appBar: View, feed: View?, dark: Boolean) {
+            appBarRef = WeakReference(appBar)
+            feedRef = WeakReference(feed)
+            isDark = dark
+        }
+
+        override fun onAttachedToWindow() {
+            super.onAttachedToWindow()
+            viewTreeObserver.addOnPreDrawListener(preDrawListener)
+        }
+
+        override fun onDetachedFromWindow() {
+            viewTreeObserver.removeOnPreDrawListener(preDrawListener)
+            super.onDetachedFromWindow()
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            val appBar = appBarRef.get() ?: return
+            if (!appBar.isShown || appBar.width <= 0 || appBar.height <= 0) return
+
+            val barLeft = appBar.left + insetHPx
+            val barTop = appBar.top + insetVPx
+            val barRight = appBar.right - insetHPx
+            val barBottom = appBar.bottom - insetVPx
+            val pillW = (barRight - barLeft).toInt()
+            val pillH = (barBottom - barTop).toInt()
+            if (pillW <= 16 || pillH <= 16) return
+
+            rect.set(barLeft, barTop, barRight, barBottom)
+            val r = minOf(cornerRadiusPx, pillH * 0.5f)
+
+            // Soft floating drop shadow beneath the liquid glass capsule
+            shadowPaint.setShadowLayer(
+                22f, 0f, 8f,
+                if (isDark) Color.argb(115, 0, 0, 0) else Color.argb(46, 15, 23, 42)
+            )
+            canvas.drawRoundRect(rect, r, r, shadowPaint)
+
+            val feed = feedRef.get()
+            if (Build.VERSION.SDK_INT >= 33 && canvas.isHardwareAccelerated && feed != null && feed.isShown && !isRecording) {
+                isRecording = true
+                try {
+                    blurNode.setPosition(0, 0, pillW, pillH)
+                    val rec = blurNode.beginRecording(pillW, pillH)
+                    try {
+                        rec.drawColor(if (isDark) Color.rgb(20, 22, 26) else Color.rgb(245, 247, 250))
+                        // Translate feed into the pill's local coordinate space
+                        val dx = feed.left + feed.translationX - barLeft
+                        val dy = feed.top + feed.translationY - barTop
+                        rec.translate(dx, dy)
+                        feed.draw(rec)
+                    } finally {
+                        blurNode.endRecording()
+                    }
+
+                    val blurEffect = RenderEffect.createBlurEffect(28f, 28f, Shader.TileMode.CLAMP)
+                    val shader = refractShader
+                    if (shader != null) {
+                        shader.setFloatUniform("uSize", pillW.toFloat(), pillH.toFloat())
+                        shader.setFloatUniform("uRadius", r)
+                        shader.setFloatUniform("uDark", if (isDark) 1f else 0f)
+                        val refractEffect = RenderEffect.createRuntimeShaderEffect(shader, "content")
+                        blurNode.setRenderEffect(RenderEffect.createChainEffect(refractEffect, blurEffect))
+                    } else {
+                        blurNode.setRenderEffect(blurEffect)
+                    }
+
+                    canvas.save()
+                    clipPath.reset()
+                    clipPath.addRoundRect(rect, r, r, Path.Direction.CW)
+                    canvas.clipPath(clipPath)
+                    canvas.translate(barLeft, barTop)
+                    canvas.drawRenderNode(blurNode)
+                    canvas.restore()
+                    return
+                } catch (_: Throwable) {
+                    // Fall through to clean translucent pill
+                } finally {
+                    isRecording = false
+                }
+            }
+
+            // Fallback frosted pill if hardware acceleration unavailable
+            fallbackPaint.color = if (isDark) Color.argb(190, 28, 32, 40) else Color.argb(215, 248, 250, 253)
+            canvas.drawRoundRect(rect, r, r, fallbackPaint)
         }
     }
 
